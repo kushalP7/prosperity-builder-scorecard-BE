@@ -193,29 +193,43 @@ export function buildCustomerCountyCityAcknowledgementTemplate(
   const firstName = escapeHtml(data.firstName.trim());
   const roleLabel = escapeHtml(formatLeadRoleLabel(data.leadRole));
 
-  const categoryListHtml = SCORECARD_CATEGORY_NAMES.map(
-    (label, i) => `
+  const renderCategoryColumn = (start: number, end: number) =>
+    SCORECARD_CATEGORY_NAMES.slice(start, end)
+      .map(
+        (label, i) => `
+                      <tr>
+                        <td style="padding: 4px 0; font-size: 13px; color: #4b5563; vertical-align: top; width: 24px; white-space: nowrap;">
+                          <span style="font-weight: 700; color: #B5111B;">${start + i + 1}.</span>
+                        </td>
+                        <td style="padding: 4px 0; font-size: 13px; color: #374151; font-weight: 600; white-space: nowrap;">
+                          ${escapeHtml(label)}
+                        </td>
+                      </tr>`,
+      )
+      .join('');
+
+  const categoryListHtml = `
                 <tr>
-                  <td style="padding: 5px 0; font-size: 13.5px; color: #4b5563; vertical-align: top; width: 28px;">
-                    <span style="font-weight: 700; color: #B5111B;">${i + 1}.</span>
+                  <td width="50%" valign="top" style="padding: 0 10px 0 0;">
+                    <table role="presentation" width="100%" cellpadding="0" cellspacing="0">
+                      ${renderCategoryColumn(0, 6)}
+                    </table>
                   </td>
-                  <td style="padding: 5px 0; font-size: 13.5px; color: #374151; font-weight: 600;">
-                    ${escapeHtml(label)}
+                  <td width="50%" valign="top" style="padding: 0 0 0 10px;">
+                    <table role="presentation" width="100%" cellpadding="0" cellspacing="0">
+                      ${renderCategoryColumn(6, 12)}
+                    </table>
                   </td>
-                </tr>`,
-  ).join('');
+                </tr>`;
 
   const brochureCta = brochureUrl
     ? `
-              <p style="font-size: 14px; line-height: 1.6; color: #4b5563; margin: 0 0 12px 0;">
-                Subscription pricing is shared confidentially. Download the private brochure below (not published on the public website):
-              </p>
               <table role="presentation" cellpadding="0" cellspacing="0" style="margin: 0 0 12px 0;">
                 <tr>
                   <td align="left" style="border-radius: 8px; background-color: #B5111B;">
                     <a href="${escapeHtml(brochureUrl)}"
                        style="display: inline-block; padding: 12px 22px; font-size: 13px; font-weight: 700; color: #ffffff; text-decoration: none;">
-                      Download confidential pricing brochure (PDF)
+                      Pricing brochure
                     </a>
                   </td>
                 </tr>
@@ -362,14 +376,14 @@ export function buildAdminInquiryNotificationTemplate(
   <title>New Enterprise Inquiry - Rose Associates</title>
 </head>
 <body style="margin: 0; padding: 0; background-color: #f1f5f9; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #0f172a; -webkit-font-smoothing: antialiased;">
-  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background-color: #f1f5f9; padding: 36px 16px;">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background-color: #f1f5f9; padding: 24px 16px;">
     <tr>
       <td align="center">
         <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width: 640px; background-color: #ffffff; border-radius: 8px; overflow: hidden; border: 1px solid #e2e8f0; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05);">
 
           <!-- Top Header -->
           <tr>
-            <td style="padding: 24px 36px 20px 36px;">
+            <td style="padding: 18px 36px 14px 36px;">
               <table role="presentation" width="100%" cellpadding="0" cellspacing="0">
                 <tr>
                   <td valign="middle" align="left">
@@ -390,99 +404,99 @@ export function buildAdminInquiryNotificationTemplate(
 
           <!-- Main Content Body -->
           <tr>
-            <td style="padding: 34px 36px 28px 36px;">
+            <td style="padding: 24px 36px 20px 36px;">
 
               <!-- Title -->
-              <h1 style="font-size: 28px; font-weight: 800; color: #0f172a; margin: 0 0 14px 0; letter-spacing: -0.5px; line-height: 1.2;">
+              <h1 style="font-size: 28px; font-weight: 800; color: #0f172a; margin: 0 0 10px 0; letter-spacing: -0.5px; line-height: 1.2;">
                 New Enterprise Inquiry
               </h1>
 
-              <p style="font-size: 13.5px; line-height: 1.6; color: #475569; margin: 0 0 28px 0;">
+              <p style="font-size: 13.5px; line-height: 1.5; color: #475569; margin: 0 0 16px 0;">
                 A new inquiry has been submitted through the Rose Associates Enterprise Contact Portal.<br />Please review the information below and respond directly to the prospect.
               </p>
 
               <!-- Section 1: Contact Person -->
-              <div style="font-size: 15px; font-weight: 700; color: #0f172a; margin: 0 0 6px 0;">
+              <div style="font-size: 15px; font-weight: 700; color: #0f172a; margin: 0 0 4px 0;">
                 Contact Person
               </div>
-              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin-bottom: 14px;">
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin-bottom: 8px;">
                 <tr>
                   <td style="width: 44px; border-bottom: 2.5px solid #B5111B; font-size: 0px; line-height: 0px;">&nbsp;</td>
                   <td style="border-bottom: 1px solid #e2e8f0; font-size: 0px; line-height: 0px;">&nbsp;</td>
                 </tr>
               </table>
 
-              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin-bottom: 24px; border-bottom: 1px solid #e2e8f0;">
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin-bottom: 12px;">
                 <tr>
-                  <td style="padding: 8px 0; font-size: 13.5px; color: #64748B; width: 38%;">Name</td>
-                  <td style="padding: 8px 0; font-size: 14px; font-weight: 600; color: #0f172a;">${fullName}</td>
+                  <td style="padding: 5px 0; font-size: 13.5px; color: #64748B; width: 38%;">Name</td>
+                  <td style="padding: 5px 0; font-size: 14px; font-weight: 600; color: #0f172a;">${fullName}</td>
                 </tr>
                 <tr>
-                  <td style="padding: 8px 0 16px 0; font-size: 13.5px; color: #64748B;">Title / Designation</td>
-                  <td style="padding: 8px 0 16px 0; font-size: 14px; font-weight: 600; color: #0f172a;">${jobTitle}</td>
+                  <td style="padding: 5px 0; font-size: 13.5px; color: #64748B;">Title / Designation</td>
+                  <td style="padding: 5px 0; font-size: 14px; font-weight: 600; color: #0f172a;">${jobTitle}</td>
                 </tr>
               </table>
 
               <!-- Section 2: Organization -->
-              <div style="font-size: 15px; font-weight: 700; color: #0f172a; margin: 0 0 6px 0;">
+              <div style="font-size: 15px; font-weight: 700; color: #0f172a; margin: 0 0 4px 0;">
                 Organization
               </div>
-              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin-bottom: 14px;">
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin-bottom: 8px;">
                 <tr>
                   <td style="width: 44px; border-bottom: 2.5px solid #B5111B; font-size: 0px; line-height: 0px;">&nbsp;</td>
                   <td style="border-bottom: 1px solid #e2e8f0; font-size: 0px; line-height: 0px;">&nbsp;</td>
                 </tr>
               </table>
 
-              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin-bottom: 24px; border-bottom: 1px solid #e2e8f0;">
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin-bottom: 12px;">
                 <tr>
-                  <td style="padding: 8px 0; font-size: 13.5px; color: #64748B; width: 38%;">Organization Name</td>
-                  <td style="padding: 8px 0; font-size: 14px; font-weight: 600; color: #0f172a;">${organizationName}</td>
+                  <td style="padding: 5px 0; font-size: 13.5px; color: #64748B; width: 38%;">Organization Name</td>
+                  <td style="padding: 5px 0; font-size: 14px; font-weight: 600; color: #0f172a;">${organizationName}</td>
                 </tr>
                 <tr>
-                  <td style="padding: 8px 0; font-size: 13.5px; color: #64748B;">Organization Type</td>
-                  <td style="padding: 8px 0; font-size: 14px; font-weight: 600; color: #0f172a;">${organizationType}</td>
+                  <td style="padding: 5px 0; font-size: 13.5px; color: #64748B;">Organization Type</td>
+                  <td style="padding: 5px 0; font-size: 14px; font-weight: 600; color: #0f172a;">${organizationType}</td>
                 </tr>
                 <tr>
-                  <td style="padding: 8px 0 16px 0; font-size: 13.5px; color: #64748B;">Lead Role</td>
-                  <td style="padding: 8px 0 16px 0; font-size: 14px; font-weight: 700; color: #B5111B;">${leadRoleLabel}</td>
+                  <td style="padding: 5px 0; font-size: 13.5px; color: #64748B;">Lead Role</td>
+                  <td style="padding: 5px 0; font-size: 14px; font-weight: 700; color: #B5111B;">${leadRoleLabel}</td>
                 </tr>
               </table>
 
               <!-- Section 3: Contact Information -->
-              <div style="font-size: 15px; font-weight: 700; color: #0f172a; margin: 0 0 6px 0;">
+              <div style="font-size: 15px; font-weight: 700; color: #0f172a; margin: 0 0 4px 0;">
                 Contact Information
               </div>
-              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin-bottom: 14px;">
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin-bottom: 8px;">
                 <tr>
                   <td style="width: 44px; border-bottom: 2.5px solid #B5111B; font-size: 0px; line-height: 0px;">&nbsp;</td>
                   <td style="border-bottom: 1px solid #e2e8f0; font-size: 0px; line-height: 0px;">&nbsp;</td>
                 </tr>
               </table>
 
-              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin-bottom: 24px; border-bottom: 1px solid #e2e8f0;">
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin-bottom: 12px;">
                 <tr>
-                  <td style="padding: 8px 0; font-size: 13.5px; color: #64748B; width: 38%;">Business Email</td>
-                  <td style="padding: 8px 0; font-size: 14px; font-weight: 700; color: #B5111B;">
+                  <td style="padding: 5px 0; font-size: 13.5px; color: #64748B; width: 38%;">Business Email</td>
+                  <td style="padding: 5px 0; font-size: 14px; font-weight: 700; color: #B5111B;">
                     <a href="mailto:${businessEmail}" style="color: #B5111B; text-decoration: none; font-weight: 700;">${businessEmail}</a>
                   </td>
                 </tr>
                 <tr>
-                  <td style="padding: 8px 0; font-size: 13.5px; color: #64748B;">Phone Number</td>
-                  <td style="padding: 8px 0; font-size: 14px; font-weight: 600; color: #0f172a;">
+                  <td style="padding: 5px 0; font-size: 13.5px; color: #64748B;">Phone Number</td>
+                  <td style="padding: 5px 0; font-size: 14px; font-weight: 600; color: #0f172a;">
                     <a href="tel:${phoneNumber}" style="color: #0f172a; text-decoration: none;">${phoneNumber}</a>
                   </td>
                 </tr>
                 <tr>
-                  <td style="padding: 8px 0 16px 0; font-size: 13.5px; color: #64748B;">Location</td>
-                  <td style="padding: 8px 0 16px 0; font-size: 14px; font-weight: 600; color: #0f172a;">${locationStr}</td>
+                  <td style="padding: 5px 0; font-size: 13.5px; color: #64748B;">Location</td>
+                  <td style="padding: 5px 0; font-size: 14px; font-weight: 600; color: #0f172a;">${locationStr}</td>
                 </tr>
                 ${
                   notes
                     ? `
                 <tr>
-                  <td style="padding: 8px 0 16px 0; font-size: 13.5px; color: #64748B; vertical-align: top;">Project Notes</td>
-                  <td style="padding: 8px 0 16px 0; font-size: 14px; color: #0f172a; line-height: 1.5;">${notes}</td>
+                  <td style="padding: 5px 0; font-size: 13.5px; color: #64748B; vertical-align: top;">Project Notes</td>
+                  <td style="padding: 5px 0; font-size: 14px; color: #0f172a; line-height: 1.5;">${notes}</td>
                 </tr>
                 `
                     : ''
@@ -490,10 +504,10 @@ export function buildAdminInquiryNotificationTemplate(
               </table>
 
               <!-- Section 4: Next Steps -->
-              <div style="font-size: 15px; font-weight: 700; color: #0f172a; margin: 0 0 6px 0;">
+              <div style="font-size: 15px; font-weight: 700; color: #0f172a; margin: 0 0 4px 0;">
                 Next Steps
               </div>
-              <p style="font-size: 13.5px; line-height: 1.5; color: #475569; margin: 0 0 18px 0;">
+              <p style="font-size: 13.5px; line-height: 1.5; color: #475569; margin: 0 0 12px 0;">
                 Please review this inquiry and respond directly to the prospect based on their requirements.
               </p>
 
@@ -514,7 +528,7 @@ export function buildAdminInquiryNotificationTemplate(
 
           <!-- Footer -->
           <tr>
-            <td style="padding: 20px 36px 28px 36px; border-top: 1px solid #e2e8f0; background-color: #ffffff;">
+            <td style="padding: 16px 36px 20px 36px; border-top: 1px solid #e2e8f0; background-color: #ffffff;">
               <table role="presentation" width="100%" cellpadding="0" cellspacing="0">
                 <tr>
                   <td valign="middle" align="left">
