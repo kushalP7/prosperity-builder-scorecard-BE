@@ -1,16 +1,21 @@
-import { Controller, Get, Post, Put, Delete, Body, Param, Query } from '@nestjs/common';
+import { Controller, Get, Post, Put, Delete, Body, Param, ParseUUIDPipe, Query, UseInterceptors } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiQuery, ApiBearerAuth } from '@nestjs/swagger';
 import { LandingMediaService } from '../services/landing-media.service';
 import { CreateLandingMediaDto } from '../dto/create-landing-media.dto';
 import { UpdateLandingMediaDto } from '../dto/update-landing-media.dto';
 import { Public } from '../../auth/decorators/public.decorator';
+import { LandingPublicThrottle } from '../../../common/decorators/landing-throttle.decorator';
+import { cleanLimit, cleanPage, cleanText, cleanYear } from '../../../common/utils/query-params';
+import { LandingCacheInterceptor } from '../cache/landing-cache.interceptor';
 
 @ApiTags('Landing CMS Media')
+@UseInterceptors(LandingCacheInterceptor)
 @Controller(['api/v1/landing-cms/media', 'landing-cms/media'])
 export class LandingMediaController {
   constructor(private readonly mediaService: LandingMediaService) { }
 
   @Public()
+  @LandingPublicThrottle()
   @Get()
   @ApiOperation({ summary: 'Get all media sphere items (public for landing page)' })
   @ApiQuery({ name: 'mediaType', required: false, description: 'Filter by media type (video, audio, document)' })
@@ -35,22 +40,23 @@ export class LandingMediaController {
   ) {
     const featuredOnly = featured === 'true' ? true : featured === 'false' ? false : undefined;
     return this.mediaService.findAll({
-      mediaType,
-      category,
-      status,
+      mediaType: cleanText(mediaType, 30),
+      category: cleanText(category, 60),
+      status: cleanText(status, 30),
       featured: featuredOnly,
-      search,
-      year,
-      sortBy,
-      page: page !== undefined && page !== '' ? parseInt(page, 10) : undefined,
-      limit: limit !== undefined && limit !== '' ? parseInt(limit, 10) : undefined,
+      search: cleanText(search),
+      year: cleanYear(year),
+      sortBy: cleanText(sortBy, 30),
+      page: cleanPage(page),
+      limit: cleanLimit(limit),
     });
   }
 
   @Public()
+  @LandingPublicThrottle()
   @Get(':id')
   @ApiOperation({ summary: 'Get media item by ID (public for landing page)' })
-  async findOne(@Param('id') id: string) {
+  async findOne(@Param('id', new ParseUUIDPipe()) id: string) {
     return this.mediaService.findOne(id);
   }
 

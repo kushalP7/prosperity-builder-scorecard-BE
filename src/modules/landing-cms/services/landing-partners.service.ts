@@ -1,4 +1,5 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { MAX_UNPAGINATED_ROWS } from '../../../common/utils/query-params';
 import { InjectModel } from '@nestjs/sequelize';
 import { LandingPartner } from '../entities/landing-partner.entity';
 import { CreateLandingPartnerDto } from '../dto/create-landing-partner.dto';
@@ -60,6 +61,7 @@ export class LandingPartnersService {
     return this.partnerModel.findAll({
       where,
       order,
+      limit: MAX_UNPAGINATED_ROWS, // safety ceiling for calls without page/limit
     });
   }
 

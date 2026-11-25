@@ -1,16 +1,21 @@
-import { Controller, Get, Post, Put, Delete, Body, Param, Query } from '@nestjs/common';
+import { Controller, Get, Post, Put, Delete, Body, Param, ParseUUIDPipe, Query, UseInterceptors } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiQuery, ApiBearerAuth } from '@nestjs/swagger';
 import { LandingProjectsService } from '../services/landing-projects.service';
 import { CreateLandingProjectDto } from '../dto/create-landing-project.dto';
 import { UpdateLandingProjectDto } from '../dto/update-landing-project.dto';
 import { Public } from '../../auth/decorators/public.decorator';
+import { LandingPublicThrottle } from '../../../common/decorators/landing-throttle.decorator';
+import { cleanLimit, cleanPage, cleanText, cleanYear } from '../../../common/utils/query-params';
+import { LandingCacheInterceptor } from '../cache/landing-cache.interceptor';
 
 @ApiTags('Landing CMS Projects')
+@UseInterceptors(LandingCacheInterceptor)
 @Controller(['api/v1/landing-cms/projects', 'landing-cms/projects'])
 export class LandingProjectsController {
   constructor(private readonly projectsService: LandingProjectsService) {}
 
   @Public()
+  @LandingPublicThrottle()
   @Get()
   @ApiOperation({ summary: 'Get all landing portfolio projects (public)' })
   @ApiQuery({ name: 'category', required: false })
@@ -31,20 +36,21 @@ export class LandingProjectsController {
   ) {
     const featuredOnly = featured === 'true' ? true : featured === 'false' ? false : undefined;
     return this.projectsService.findAll({
-      category,
-      status,
+      category: cleanText(category, 60),
+      status: cleanText(status, 30),
       featured: featuredOnly,
-      search,
-      sortBy,
-      page: page !== undefined && page !== '' ? parseInt(page, 10) : undefined,
-      limit: limit !== undefined && limit !== '' ? parseInt(limit, 10) : undefined,
+      search: cleanText(search),
+      sortBy: cleanText(sortBy, 30),
+      page: cleanPage(page),
+      limit: cleanLimit(limit),
     });
   }
 
   @Public()
+  @LandingPublicThrottle()
   @Get(':id')
   @ApiOperation({ summary: 'Get landing project by ID (public)' })
-  async findById(@Param('id') id: string) {
+  async findById(@Param('id', new ParseUUIDPipe()) id: string) {
     return this.projectsService.findById(id);
   }
 

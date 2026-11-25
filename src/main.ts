@@ -1,4 +1,5 @@
 import { NestFactory } from '@nestjs/core';
+import { NestExpressApplication } from '@nestjs/platform-express';
 import { ValidationPipe, Logger } from '@nestjs/common';
 import { SwaggerModule, DocumentBuilder } from '@nestjs/swagger';
 import { config as loadDotenv } from 'dotenv';
@@ -7,7 +8,9 @@ import { HttpExceptionFilter } from './common/filters/http-exception.filter';
 import { TransformInterceptor } from './common/interceptors/transform.interceptor';
 import { runPendingMigrations } from './database/run-migrations';
 import { getErrorMessage } from './common/errors';
+import { resolveCorsOrigins, resolveTrustProxy } from './common/config/network.config';
 const compression = require('compression');
+const helmet = require('helmet');
 
 // Load .env before migrations (EC2/prod usually already has process.env set)
 loadDotenv();
@@ -34,16 +37,39 @@ async function bootstrap() {
     logger.warn('AUTO_MIGRATE=false — skipping migrations on boot.');
   }
 
-  const app = await NestFactory.create(AppModule);
+  const app = await NestFactory.create<NestExpressApplication>(AppModule);
+  const isProd = process.env.NODE_ENV === 'production';
+
+  // Behind nginx / a load balancer req.ip is the proxy unless we trust X-Forwarded-For.
+  // Rate limiting keys on req.ip, so this keeps one abusive client from throttling everyone.
+  const trustProxy = resolveTrustProxy();
+  app.set('trust proxy', trustProxy);
+  logger.log(`Express trust proxy: ${String(trustProxy)}`);
+
+  // Security headers (CSP only in production: Swagger UI needs inline scripts in dev)
+  app.use(
+    helmet({
+      contentSecurityPolicy: isProd ? undefined : false,
+      // API responses are fetched cross-origin by the SPA
+      crossOriginResourcePolicy: { policy: 'cross-origin' },
+    }),
+  );
 
   // Enable HTTP Gzip compression for fast payloads
   app.use(compression());
 
-  // Enable CORS
+  // CORS: set CORS_ORIGINS="https://your-site.com,https://www.your-site.com" to restrict.
+  // FRONTEND_URL is always allowed. Unset keeps the previous permissive behaviour.
+  const corsOrigins = resolveCorsOrigins();
+  if (!corsOrigins && isProd) {
+    logger.warn('CORS_ORIGINS is not set - allowing ALL origins. Set it in production .env to restrict.');
+  }
   app.enableCors({
-    origin: '*',
+    origin: corsOrigins ?? '*',
     methods: 'GET,HEAD,PUT,PATCH,POST,DELETE,OPTIONS',
     credentials: true,
+    // Lets the browser read the retry delay on 429 responses
+    exposedHeaders: ['Retry-After'],
   });
 
   // Global Interceptors & Filters

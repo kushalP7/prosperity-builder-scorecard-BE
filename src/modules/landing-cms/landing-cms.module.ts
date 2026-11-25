@@ -13,6 +13,7 @@ import { LandingProjectsController } from './controllers/landing-projects.contro
 import { LandingPartnersService } from './services/landing-partners.service';
 import { LandingPartnersController } from './controllers/landing-partners.controller';
 import { UploadsModule } from '../uploads/uploads.module';
+import { LandingCacheService } from './cache/landing-cache.service';
 
 @Module({
   imports: [
@@ -26,6 +27,7 @@ import { UploadsModule } from '../uploads/uploads.module';
     LandingPartnersController,
   ],
   providers: [
+    LandingCacheService,
     LandingReportsService,
     LandingMediaService,
     LandingProjectsService,

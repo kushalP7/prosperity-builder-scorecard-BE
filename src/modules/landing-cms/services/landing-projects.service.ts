@@ -1,4 +1,5 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
+import { MAX_UNPAGINATED_ROWS } from '../../../common/utils/query-params';
 import { InjectModel } from '@nestjs/sequelize';
 import { LandingProject } from '../entities/landing-project.entity';
 import { CreateLandingProjectDto } from '../dto/create-landing-project.dto';
@@ -79,6 +80,7 @@ export class LandingProjectsService {
     return this.projectModel.findAll({
       where,
       order,
+      limit: MAX_UNPAGINATED_ROWS, // safety ceiling for calls without page/limit
     });
   }
 

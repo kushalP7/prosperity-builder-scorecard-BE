@@ -1,16 +1,21 @@
-import { Controller, Get, Post, Put, Delete, Body, Param, Query } from '@nestjs/common';
+import { Controller, Get, Post, Put, Delete, Body, Param, ParseUUIDPipe, Query, UseInterceptors } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiQuery, ApiBearerAuth } from '@nestjs/swagger';
 import { LandingReportsService } from '../services/landing-reports.service';
 import { CreateLandingReportDto } from '../dto/create-landing-report.dto';
 import { UpdateLandingReportDto } from '../dto/update-landing-report.dto';
 import { Public } from '../../auth/decorators/public.decorator';
+import { LandingPublicThrottle } from '../../../common/decorators/landing-throttle.decorator';
+import { cleanLimit, cleanPage, cleanText, cleanYear } from '../../../common/utils/query-params';
+import { LandingCacheInterceptor } from '../cache/landing-cache.interceptor';
 
 @ApiTags('Landing CMS Reports')
+@UseInterceptors(LandingCacheInterceptor)
 @Controller(['api/v1/landing-cms/reports', 'landing-cms/reports'])
 export class LandingReportsController {
   constructor(private readonly reportsService: LandingReportsService) { }
 
   @Public()
+  @LandingPublicThrottle()
   @Get()
   @ApiOperation({ summary: 'Get all landing page reports (public)' })
   @ApiQuery({ name: 'status', required: false })
@@ -31,30 +36,31 @@ export class LandingReportsController {
     @Query('year') year?: string,
     @Query('type') type?: string,
   ) {
-    const featuredOnly = featured === 'true';
     return this.reportsService.findAll({
-      status,
-      featuredOnly,
-      search,
-      page: page !== undefined && page !== '' ? parseInt(page, 10) : undefined,
-      limit: limit !== undefined && limit !== '' ? parseInt(limit, 10) : undefined,
-      sortBy,
-      year,
-      type,
+      status: cleanText(status, 30),
+      featuredOnly: featured === 'true',
+      search: cleanText(search),
+      page: cleanPage(page),
+      limit: cleanLimit(limit),
+      sortBy: cleanText(sortBy, 30),
+      year: cleanYear(year),
+      type: cleanText(type, 30),
     });
   }
 
   @Public()
+  @LandingPublicThrottle()
   @Get('slug/:slug')
   @ApiOperation({ summary: 'Get report details by slug (public)' })
   async findBySlug(@Param('slug') slug: string) {
-    return this.reportsService.findBySlug(slug);
+    return this.reportsService.findBySlug(slug.slice(0, 200));
   }
 
   @Public()
+  @LandingPublicThrottle()
   @Get(':id')
   @ApiOperation({ summary: 'Get report details by ID (public)' })
-  async findById(@Param('id') id: string) {
+  async findById(@Param('id', new ParseUUIDPipe()) id: string) {
     return this.reportsService.findById(id);
   }
 

@@ -1,4 +1,5 @@
 import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
+import { MAX_UNPAGINATED_ROWS } from '../../../common/utils/query-params';
 import { InjectModel } from '@nestjs/sequelize';
 import { LandingReport } from '../entities/landing-report.entity';
 import { CreateLandingReportDto } from '../dto/create-landing-report.dto';
@@ -123,6 +124,7 @@ export class LandingReportsService {
     return this.reportModel.findAll({
       where,
       order,
+      limit: MAX_UNPAGINATED_ROWS, // safety ceiling for calls without page/limit
     });
   }
 

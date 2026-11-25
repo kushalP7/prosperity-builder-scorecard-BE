@@ -1,4 +1,5 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
+import { MAX_UNPAGINATED_ROWS } from '../../../common/utils/query-params';
 import { InjectModel } from '@nestjs/sequelize';
 import { LandingMedia } from '../entities/landing-media.entity';
 import { CreateLandingMediaDto } from '../dto/create-landing-media.dto';
@@ -105,6 +106,7 @@ export class LandingMediaService {
     return this.mediaModel.findAll({
       where,
       order,
+      limit: MAX_UNPAGINATED_ROWS, // safety ceiling for calls without page/limit
     });
   }
 

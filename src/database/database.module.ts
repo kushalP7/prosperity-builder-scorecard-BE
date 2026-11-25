@@ -25,6 +25,11 @@ import { User } from '../modules/users/entities/user.entity';
 import { Inquiry } from '../modules/inquiries/entities/inquiry.entity';
 import { postgresDialectOptions } from './sequelize';
 
+function poolNumber(raw: string | undefined, fallback: number): number {
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
 @Module({
   imports: [
     SequelizeModule.forRootAsync({
@@ -38,6 +43,14 @@ import { postgresDialectOptions } from './sequelize';
         password: configService.get<string>('DB_PASSWORD'),
         database: configService.get<string>('DB_DATABASE'),
         dialectOptions: postgresDialectOptions(configService.get<string>('DB_HOST')),
+        // Bounded pool: under a request flood we queue briefly then fail fast (503-ish)
+        // instead of hanging on Sequelize's default 30s acquire wait.
+        pool: {
+          max: poolNumber(configService.get<string>('DB_POOL_MAX'), 10),
+          min: 0,
+          acquire: poolNumber(configService.get<string>('DB_POOL_ACQUIRE_MS'), 15000),
+          idle: poolNumber(configService.get<string>('DB_POOL_IDLE_MS'), 10000),
+        },
         models: [
           User,
           AppSettings,
