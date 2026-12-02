@@ -3,6 +3,7 @@ import {
   Get,
   Post,
   Param,
+  Query,
   Body,
   UseGuards,
   ForbiddenException,
@@ -21,7 +22,7 @@ export class CalibrationController {
   private assertStaff(role?: string) {
     const r = String(role || '').toLowerCase();
     if (r === 'customer' || r === 'subscriber' || r === 'client_viewer' || r === 'viewer') {
-      throw new ForbiddenException('Customers cannot access calibration or publish controls.');
+      throw new ForbiddenException('Clients cannot access calibration or publish controls.');
     }
   }
 
@@ -36,7 +37,11 @@ export class CalibrationController {
     @CurrentUser() user: { role?: string },
     @Param('projectId') projectId: string,
   ) {
-    // Customers may view rollup scores on executive scorecard; block write actions only
+    // Customers may view rollup scores once the order is paid in full; block write actions only
+    const role = String(user?.role || '').toLowerCase();
+    if (['customer', 'subscriber', 'client_viewer', 'viewer'].includes(role)) {
+      await this.calculatorService.assertScoresReleasedForCustomer(projectId);
+    }
     return this.calculatorService.getRollup(projectId);
   }
 
@@ -44,10 +49,11 @@ export class CalibrationController {
   async downloadTopLowPdf(
     @CurrentUser() user: { role?: string },
     @Param('projectId') projectId: string,
+    @Query('cycleId') cycleId: string | undefined,
     @Res() res: Response,
   ) {
     this.assertSuperAdmin(user?.role);
-    const { buffer, filename } = await this.calculatorService.getTopLowPerformingPdf(projectId);
+    const { buffer, filename } = await this.calculatorService.getTopLowPerformingPdf(projectId, cycleId);
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
     res.setHeader('Content-Length', String(buffer.length));

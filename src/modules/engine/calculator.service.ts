@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
   Inject,
@@ -7,9 +8,12 @@ import {
   Optional,
   Logger,
 } from '@nestjs/common';
+import { QueryTypes } from 'sequelize';
+import { orderHoldsReports } from '../../common/order-entitlement';
 import { InjectModel } from '@nestjs/sequelize';
 import { ScorecardRollup } from './entities/scorecard-rollup.entity';
 import { Project, ProjectStatus } from '../projects/entities/project.entity';
+import { ProjectCycle } from '../projects/entities/project-cycle.entity';
 import { ProjectDataRecord } from '../projects/entities/project-data-record.entity';
 import { QuestionnaireSubmission } from '../intake/entities/questionnaire-submission.entity';
 import { ExternalDataStaging } from '../ingestion/entities/external-data-staging.entity';
@@ -19,11 +23,16 @@ import { OrdersService } from '../orders/orders.service';
 import { UploadsService } from '../uploads/uploads.service';
 import { getErrorMessage } from '../../common/errors';
 import { buildInitialScorecardPdf, buildTopLowPerformingPdf } from '../../common/initial-scorecard-pdf';
+import { ScorecardCalcService } from './scorecard-calc.service';
 
 export type CertifiedReportPayload = {
   reportUrl: string;
   reportPublicId?: string;
   reportFileName?: string;
+  /** When true, email the saved detailed report to the customer. */
+  sendEmail?: boolean;
+  /** Released report. The PDF is stored on that report, not the active project. */
+  cycleId?: string;
 };
 
 export const SCORECARD_CATEGORIES = [
@@ -51,12 +60,27 @@ export class CalculatorService {
     @InjectModel(ProjectDataRecord) private recordModel: typeof ProjectDataRecord,
     @InjectModel(QuestionnaireSubmission) private questionnaireModel: typeof QuestionnaireSubmission,
     @InjectModel(ExternalDataStaging) private stagingModel: typeof ExternalDataStaging,
+    @InjectModel(ProjectCycle) private cycleModel: typeof ProjectCycle,
     private paymentsService: PaymentsService,
     @Optional()
     @Inject(forwardRef(() => OrdersService))
     private ordersService?: OrdersService,
     @Optional() private uploadsService?: UploadsService,
+    @Optional()
+    @Inject(forwardRef(() => ScorecardCalcService))
+    private scorecardCalcService?: ScorecardCalcService,
   ) {}
+
+  /** Customers see scores only once the project's order is paid in full (scores are part of the final report). */
+  async assertScoresReleasedForCustomer(projectId: string): Promise<void> {
+    const rows = await this.projectModel.sequelize!.query<{ status: string; amountPaid: number | string }>(
+      `SELECT o."status", o."amountPaid" FROM "Projects" p JOIN "Orders" o ON o."id" = p."orderId" WHERE p."id" = :projectId`,
+      { replacements: { projectId }, type: QueryTypes.SELECT },
+    );
+    if (rows[0] && orderHoldsReports(rows[0])) {
+      throw new ForbiddenException('Your scores will be available once the second installment is received.');
+    }
+  }
 
   private assertReportPayload(payload?: CertifiedReportPayload) {
     const url = String(payload?.reportUrl || '').trim();
@@ -137,6 +161,9 @@ export class CalculatorService {
   }
 
   async calculateProjectScorecard(projectId: string): Promise<ScorecardRollup> {
+    if (this.scorecardCalcService) {
+      await this.scorecardCalcService.calculateAllRowsForProject(projectId, { skipRollup: true });
+    }
     const project = await this.projectModel.findByPk(projectId);
     if (!project) throw new NotFoundException(`Project ${projectId} not found`);
 
@@ -358,20 +385,14 @@ export class CalculatorService {
       }
     }
 
-    this.ordersService
-      ?.sendCertifiedReportEmail(projectId, {
-        isResend: wasAlreadyPublished && Boolean(previousUrl),
-        reportKind: 'initial',
-      })
-      .then((r) => {
-        if (r.sent) this.logger.log(`Initial scorecard emailed to ${r.to} for project ${projectId}`);
-        else if (r.skipped) this.logger.log(`Initial scorecard email skipped for project ${projectId}: ${r.reason}`);
-      })
-      .catch((err: unknown) => {
-        this.logger.warn(
-          `Initial scorecard email soft-failed after publish for ${projectId}: ${getErrorMessage(err)}`,
-        );
-      });
+    // The initial PDF is internal only. Customers receive the final report by email once it is uploaded
+    // (and, for installment orders, after the second installment is recorded), so nothing is sent here.
+    const emailStatus = { sent: false, reason: 'The initial scorecard is not sent to the client.' };
+    void wasAlreadyPublished;
+    void previousUrl;
+
+    const message =
+      'Scorecard published. The initial PDF stays internal; the client will receive the final report once it is uploaded.';
 
     return {
       projectId,
@@ -383,20 +404,82 @@ export class CalculatorService {
       certifiedReportFileName: project.certifiedReportFileName,
       certifiedReportUploadedAt: project.certifiedReportUploadedAt,
       rollup,
-      message:
-        'Scorecard published. Initial PDF generated and emailed to the customer. Upload the detailed report when ready (typically 15–30 days).',
+      emailStatus,
+      message,
     };
   }
 
+  /** Sends a report email and reports the outcome as a plain object (never throws). */
+  private async sendReportEmail(
+    projectId: string,
+    reportKind: 'initial' | 'detailed',
+    isResend: boolean,
+    cycleId?: string,
+  ): Promise<{ sent: boolean; to?: string; reason?: string }> {
+    if (!this.ordersService) {
+      return { sent: false, reason: 'Email service is unavailable.' };
+    }
+    try {
+      const r = await this.ordersService.sendCertifiedReportEmail(projectId, {
+        isResend,
+        reportKind,
+        cycleId,
+      });
+      if (r.sent) {
+        this.logger.log(`${reportKind} scorecard emailed to ${r.to} for project ${projectId}`);
+        return { sent: true, to: r.to };
+      }
+      const reason =
+        r.reason === 'no_order'
+          ? 'This project is not linked to a client order, so there is no client to email.'
+          : r.reason === 'order_missing'
+            ? 'The linked order could not be found.'
+            : r.reason === 'payment_due'
+              ? 'Held: the second installment is not recorded yet. The report is emailed automatically once it is.'
+              : `Email skipped (${r.reason || 'unknown reason'}).`;
+      this.logger.warn(`${reportKind} scorecard email skipped for project ${projectId}: ${reason}`);
+      return { sent: false, reason };
+    } catch (err: unknown) {
+      const reason = `Email failed: ${getErrorMessage(err)}`;
+      this.logger.warn(`${reportKind} scorecard email failed for ${projectId}: ${getErrorMessage(err)}`);
+      return { sent: false, reason };
+    }
+  }
+
   /** Super-admin download: combined Top + Lowest performing modules PDF (published only). */
-  async getTopLowPerformingPdf(projectId: string): Promise<{ buffer: Buffer; filename: string }> {
+  async getTopLowPerformingPdf(projectId: string, cycleId?: string | null): Promise<{ buffer: Buffer; filename: string }> {
     const project = await this.projectModel.findByPk(projectId);
     if (!project) throw new NotFoundException(`Project ${projectId} not found`);
-    if (project.status !== ProjectStatus.PUBLISHED) {
-      throw new BadRequestException('Publish the scorecard before downloading Top & Lowest reports.');
-    }
 
-    const rollup = await this.getRollup(projectId);
+    let rollup: any;
+    let nameSuffix = '';
+    const requestedCycle = String(cycleId || '').trim();
+    if (requestedCycle) {
+      const rows = await this.projectModel.sequelize!.query<{
+        status: string;
+        sequence: number;
+        rollupSnapshot: any;
+      }>(
+        `SELECT status, sequence, "rollupSnapshot"
+         FROM "ProjectCycles"
+         WHERE id = :cycleId AND "projectId" = :projectId
+         LIMIT 1`,
+        { replacements: { cycleId: requestedCycle, projectId }, type: QueryTypes.SELECT },
+      );
+      const cycle = rows[0];
+      if (!cycle) throw new NotFoundException('Report cycle not found');
+      if (cycle.status !== ProjectStatus.PUBLISHED) {
+        throw new BadRequestException('Publish the scorecard before downloading Top & Lowest reports.');
+      }
+      rollup = cycle.rollupSnapshot;
+      const sequence = Number(cycle.sequence) || 0;
+      nameSuffix = sequence <= 0 ? '-Initial' : `-Update-${sequence}`;
+    } else {
+      if (project.status !== ProjectStatus.PUBLISHED) {
+        throw new BadRequestException('Publish the scorecard before downloading Top & Lowest reports.');
+      }
+      rollup = await this.getRollup(projectId);
+    }
     if (!rollup?.categoryScores?.length) {
       throw new BadRequestException('No category scores available for this project.');
     }
@@ -405,7 +488,7 @@ export class CalculatorService {
     const safeName = String(project.name || 'Scorecard')
       .replace(/[^a-zA-Z0-9._-]+/g, '_')
       .slice(0, 60);
-    const filename = `Top-Low-Performing-${safeName}.pdf`;
+    const filename = `Top-Low-Performing-${safeName}${nameSuffix}.pdf`;
 
     const buffer = await buildTopLowPerformingPdf({
       projectName: project.name,
@@ -426,6 +509,9 @@ export class CalculatorService {
   }
 
   async replaceCertifiedReport(projectId: string, report: CertifiedReportPayload): Promise<any> {
+    const cycleId = String(report.cycleId || '').trim();
+    if (cycleId) return this.replaceCycleCertifiedReport(projectId, cycleId, report);
+
     const project = await this.projectModel.findByPk(projectId);
     if (!project) throw new NotFoundException(`Project ${projectId} not found`);
 
@@ -434,23 +520,20 @@ export class CalculatorService {
     }
 
     const hadDetailed = Boolean(String(project.certifiedReportUrl || '').trim());
+    const sendEmail = report.sendEmail === true;
     await this.applyCertifiedReport(project, report);
     await project.reload();
 
-    this.ordersService
-      ?.sendCertifiedReportEmail(projectId, {
-        isResend: hadDetailed,
-        reportKind: 'detailed',
-      })
-      .then((r) => {
-        if (r.sent) this.logger.log(`Detailed scorecard emailed to ${r.to} for project ${projectId}`);
-        else if (r.skipped) this.logger.log(`Detailed report email skipped for project ${projectId}: ${r.reason}`);
-      })
-      .catch((err: unknown) => {
-        this.logger.warn(
-          `Detailed scorecard email soft-failed after upload for ${projectId}: ${getErrorMessage(err)}`,
-        );
-      });
+    const emailStatus = sendEmail
+      ? await this.sendReportEmail(projectId, 'detailed', hadDetailed)
+      : null;
+
+    const saved = hadDetailed ? 'Detailed report replaced.' : 'Detailed report saved.';
+    const message = !emailStatus
+      ? `${saved} The client was not emailed.`
+      : emailStatus.sent
+        ? `${saved} Emailed to ${emailStatus.to}.`
+        : `${saved} The client email was NOT sent: ${emailStatus.reason}`;
 
     return {
       projectId,
@@ -461,9 +544,70 @@ export class CalculatorService {
       certifiedReportPublicId: project.certifiedReportPublicId,
       certifiedReportFileName: project.certifiedReportFileName,
       certifiedReportUploadedAt: project.certifiedReportUploadedAt,
-      message: hadDetailed
-        ? 'Detailed scorecard report replaced and emailed to the customer.'
-        : 'Detailed scorecard report uploaded and emailed to the customer.',
+      emailStatus,
+      message,
+    };
+  }
+
+  /** Stores the detailed PDF on a released report. The active project's file is left as it is. */
+  private async replaceCycleCertifiedReport(projectId: string, cycleId: string, report: CertifiedReportPayload) {
+    const project = await this.projectModel.findByPk(projectId);
+    if (!project) throw new NotFoundException(`Project ${projectId} not found`);
+
+    const cycle = await this.cycleModel.findOne({ where: { id: cycleId, projectId } });
+    if (!cycle) throw new NotFoundException('Report cycle not found');
+    if (!cycle.frozen) {
+      throw new BadRequestException('Upload the active report from the current project.');
+    }
+    if (cycle.status !== ProjectStatus.PUBLISHED) {
+      throw new BadRequestException('Publish the scorecard before uploading the detailed report.');
+    }
+
+    const next = this.assertReportPayload(report);
+    const previousUrl = cycle.certifiedReportUrl;
+    const previousPublicId = cycle.certifiedReportPublicId;
+    const hadDetailed = Boolean(String(previousUrl || '').trim());
+
+    await cycle.update({
+      certifiedReportUrl: next.reportUrl,
+      certifiedReportPublicId: next.reportPublicId,
+      certifiedReportFileName: next.reportFileName,
+      certifiedReportUploadedAt: new Date(),
+    });
+
+    if (this.uploadsService && previousUrl && previousUrl !== next.reportUrl) {
+      try {
+        if (previousPublicId) {
+          await this.uploadsService.deleteFile(previousPublicId, 'auto');
+        } else {
+          await this.uploadsService.deleteFileByUrl(previousUrl);
+        }
+      } catch (err: unknown) {
+        this.logger.warn(`Failed to delete previous certified report: ${getErrorMessage(err)}`);
+      }
+    }
+
+    const sendEmail = report.sendEmail === true;
+    const emailStatus = sendEmail
+      ? await this.sendReportEmail(projectId, 'detailed', hadDetailed, cycleId)
+      : null;
+    const saved = hadDetailed ? 'Detailed report replaced.' : 'Detailed report saved.';
+    const message = !emailStatus
+      ? `${saved} The client was not emailed.`
+      : emailStatus.sent
+        ? `${saved} Emailed to ${emailStatus.to}.`
+        : `${saved} The client email was NOT sent: ${emailStatus.reason}`;
+
+    return {
+      projectId,
+      cycleId,
+      status: cycle.status,
+      certifiedReportUrl: cycle.certifiedReportUrl,
+      certifiedReportPublicId: cycle.certifiedReportPublicId,
+      certifiedReportFileName: cycle.certifiedReportFileName,
+      certifiedReportUploadedAt: cycle.certifiedReportUploadedAt,
+      emailStatus,
+      message,
     };
   }
 }

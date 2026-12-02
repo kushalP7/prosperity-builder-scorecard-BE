@@ -307,4 +307,27 @@ export class S3StorageProvider implements IStorageProvider {
       { expiresIn },
     );
   }
+
+  /** Read a stored object fully into memory (used for authorized, server-side downloads). */
+  async getObjectBuffer(key: string): Promise<Buffer> {
+    const cleanKey = key.replace(/^\/+/, '');
+    const res = await this.s3Client.send(
+      new GetObjectCommand({
+        Bucket: this.bucket,
+        Key: cleanKey,
+      }),
+    );
+    const body = res.Body as any;
+    if (!body) {
+      throw new BadRequestException('Stored file is empty or missing.');
+    }
+    if (typeof body.transformToByteArray === 'function') {
+      return Buffer.from(await body.transformToByteArray());
+    }
+    const chunks: Buffer[] = [];
+    for await (const chunk of body as AsyncIterable<Uint8Array>) {
+      chunks.push(Buffer.from(chunk));
+    }
+    return Buffer.concat(chunks);
+  }
 }

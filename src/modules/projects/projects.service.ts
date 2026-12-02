@@ -17,12 +17,17 @@ import { ScorecardCalcService } from '../engine/scorecard-calc.service';
 import { ScorecardRollup } from '../engine/entities/scorecard-rollup.entity';
 import { Order } from '../orders/entities/order.entity';
 import { OrdersService } from '../orders/orders.service';
-import { projectSlotsForPackage } from '../../common/package-allowance';
+import { projectSlotsForOrder } from '../../common/package-allowance';
+import { ENTITLED_ORDER_WHERE, orderHoldsReports, orderIsEntitled } from '../../common/order-entitlement';
 import { isValidSeFips, resolveSeFips } from '../../common/se-counties';
 import { isValidSePlace, resolveSePlace } from '../../common/se-places';
 import { getErrorMessage } from '../../common/errors';
 import { LICENSED_SOURCE_LABELS, LicensedProvider, resolveMetricFillPolicy } from '../../common/metric-source-policy';
 import { LicensedImportDto } from './dto/licensed-import.dto';
+import { UploadsService } from '../uploads/uploads.service';
+import { QuestionnaireStatus, QuestionnaireSubmission } from '../intake/entities/questionnaire-submission.entity';
+import { ProjectCyclesService } from './project-cycles.service';
+import { buildInitialScorecardPdf } from '../../common/initial-scorecard-pdf';
 
 export type ActorUser = { id: string; email?: string; role?: string };
 
@@ -33,13 +38,136 @@ export class ProjectsService {
     @InjectModel(ProjectDataRecord) private recordModel: typeof ProjectDataRecord,
     @InjectModel(TemplateSection) private templateSectionModel: typeof TemplateSection,
     @InjectModel(Order) private orderModel: typeof Order,
+    @InjectModel(QuestionnaireSubmission) private submissionModel: typeof QuestionnaireSubmission,
+    @InjectModel(ScorecardRollup) private rollupModel: typeof ScorecardRollup,
     private sequelize: Sequelize,
     @Inject(forwardRef(() => ScorecardCalcService))
     private scorecardCalcService: ScorecardCalcService,
     @Optional()
     @Inject(forwardRef(() => OrdersService))
     private ordersService?: OrdersService,
+    @Optional()
+    private uploadsService?: UploadsService,
+    @Optional()
+    private projectCyclesService?: ProjectCyclesService,
   ) { }
+
+  /**
+   * Initial scorecard PDF for a project (staff only).
+   * Rebuilt from the saved scores and the current category icons so a stored file
+   * does not keep an older, cropped icon set. Falls back to the stored file.
+   */
+  async getInitialReportPdf(
+    projectId: string,
+    actor?: ActorUser | null,
+    cycleId?: string | null,
+  ): Promise<{ buffer: Buffer; filename: string }> {
+    const project = await this.projectModel.findByPk(projectId);
+    if (!project) throw new NotFoundException(`Project ${projectId} not found`);
+    if (actor && this.isCustomerRole(actor.role)) {
+      // Customers receive the final report only; the initial PDF is internal.
+      throw new ForbiddenException('The initial scorecard is internal. Your final report will be available when it is ready.');
+    }
+    this.assertCustomerCanAccessProject(project, actor);
+    const pointer = await this.cycleReportPointer(project, cycleId, 'initial', actor);
+
+    const fresh = await this.buildInitialReportPdf(project, cycleId);
+    if (fresh) {
+      const rawName = (pointer ? pointer.fileName : project.initialReportFileName) || `Initial-Scorecard-${project.name || project.id}.pdf`;
+      return { buffer: fresh, filename: rawName.replace(/[^a-zA-Z0-9._-]+/g, '_') };
+    }
+
+    const publicId = pointer ? pointer.publicId : project.initialReportPublicId;
+    if (!publicId) {
+      throw new NotFoundException('Initial scorecard PDF not found. Re-publish the scorecard to regenerate it.');
+    }
+    if (!this.uploadsService) {
+      throw new BadRequestException('File storage is not configured.');
+    }
+
+    const buffer = await this.uploadsService.downloadBuffer(publicId);
+    const rawName = (pointer ? pointer.fileName : project.initialReportFileName) || `Initial-Scorecard-${project.name || project.id}.pdf`;
+    const filename = rawName.replace(/[^a-zA-Z0-9._-]+/g, '_');
+    return { buffer, filename };
+  }
+
+  /** Rebuilds the one-page scorecard from the saved scores and the icon files on disk. */
+  private async buildInitialReportPdf(project: Project, cycleId?: string | null): Promise<Buffer | null> {
+    let rollup: any = null;
+    if (cycleId && this.projectCyclesService) {
+      const detail = await this.projectCyclesService.getDetail(project.id, cycleId);
+      if (detail.readOnly && detail.rollup) rollup = detail.rollup;
+    }
+    if (!rollup) {
+      const row = await this.rollupModel.findOne({ where: { projectId: project.id } });
+      rollup = row ? row.toJSON() : null;
+    }
+    const scores = Array.isArray(rollup?.categoryScores) ? rollup.categoryScores : [];
+    if (!scores.length) return null;
+
+    const jurisdictionLabel = [project.city, project.county, project.state].filter(Boolean).join(', ');
+    return buildInitialScorecardPdf({
+      projectName: project.name,
+      jurisdictionLabel: jurisdictionLabel || project.name || '',
+      year: project.year,
+      overallScoreTenScale: Number(rollup.overallScoreTenScale) || 0,
+      overallScorePercentage: Number(rollup.overallScorePercentage) || 0,
+      performanceBand: String(rollup.performanceBand || 'Average'),
+      categoryScores: scores.map((c: any) => ({
+        categoryKey: c.categoryKey,
+        categoryLabel: c.categoryLabel || c.categoryKey,
+        scoreTenScale: Number(c.scoreTenScale) || 0,
+        scorePercentage: Number(c.scorePercentage) || 0,
+        rank: c.rank,
+      })),
+    });
+  }
+
+  private sanitizeFilenameSegment(value?: string | null): string {
+    return String(value || '')
+      .normalize('NFKD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-zA-Z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 60);
+  }
+
+  private async resolveCycleSequence(project: Project, pointerSequence?: number | null): Promise<number> {
+    if (typeof pointerSequence === 'number') return pointerSequence;
+    if (!this.projectCyclesService) return 0;
+    const statusMap = await this.projectCyclesService.statusByProject([project.id]);
+    return statusMap.get(project.id)?.sequence ?? 0;
+  }
+
+  /**
+   * Stored detailed (admin-uploaded) scorecard PDF, read from storage (owner or staff).
+   * Served as an attachment so the browser saves the file instead of opening a storage link.
+   */
+  async getDetailedReportPdf(
+    projectId: string,
+    actor?: ActorUser | null,
+    cycleId?: string | null,
+  ): Promise<{ buffer: Buffer; filename: string }> {
+    const project = await this.projectModel.findByPk(projectId);
+    if (!project) throw new NotFoundException(`Project ${projectId} not found`);
+    this.assertCustomerCanAccessProject(project, actor);
+    const pointer = await this.cycleReportPointer(project, cycleId, 'detailed', actor);
+
+    const publicId = pointer ? pointer.publicId : project.certifiedReportPublicId;
+    if (!publicId) {
+      throw new NotFoundException('Detailed scorecard PDF not found. Upload it from Calibration & Release.');
+    }
+    if (!this.uploadsService) {
+      throw new BadRequestException('File storage is not configured.');
+    }
+
+    const buffer = await this.uploadsService.downloadBuffer(publicId);
+    const sequence = await this.resolveCycleSequence(project, pointer?.sequence);
+    const projectPart = this.sanitizeFilenameSegment(project.name) || project.id;
+    const cyclePart = sequence > 0 ? `Update-${sequence}` : 'Initial';
+    const filename = `Certified-Report-${projectPart}-${cyclePart}.pdf`;
+    return { buffer, filename };
+  }
 
   private formatProject(project: Project): any {
     const json = project.toJSON() as any;
@@ -91,6 +219,156 @@ export class ProjectsService {
     return r === 'customer' || r === 'subscriber' || r === 'client_viewer' || r === 'viewer';
   }
 
+  /**
+   * Scores are "ready" once the questionnaire is submitted AND staff has run Sync & Calculate
+   * (status CALCULATED / IN_REVIEW). Published projects are always ready.
+   * Adds `scoresReady` to each payload; for customers, drops the rollup until ready.
+   */
+  private async applyScoreVisibility(items: any[], hideForCustomer: boolean): Promise<void> {
+    const candidateIds = items
+      .filter((p) => p.status === ProjectStatus.CALCULATED || p.status === ProjectStatus.IN_REVIEW)
+      .map((p) => p.id);
+    const submitted = new Set<string>();
+    if (candidateIds.length > 0) {
+      const rows = await this.submissionModel.findAll({
+        where: {
+          projectId: { [Op.in]: candidateIds },
+          status: { [Op.in]: [QuestionnaireStatus.SUBMITTED, QuestionnaireStatus.VERIFIED] },
+        },
+        attributes: ['projectId'],
+        raw: true,
+      });
+      rows.forEach((r: any) => submitted.add(r.projectId));
+    }
+    for (const p of items) {
+      p.scoresReady = p.status === ProjectStatus.PUBLISHED || submitted.has(p.id);
+      if (hideForCustomer && !p.scoresReady) p.rollup = null;
+    }
+
+    // Final report files are withheld while an installment is still unpaid.
+    const orderIds = Array.from(new Set(items.map((p) => p.orderId).filter(Boolean)));
+    const held = new Set<string>();
+    if (orderIds.length > 0) {
+      const orders = await this.orderModel.findAll({
+        where: { id: { [Op.in]: orderIds }, status: 'pending', amountPaid: { [Op.gt]: 0 } },
+        attributes: ['id', 'status', 'amountPaid'],
+      });
+      orders.forEach((o) => held.add(o.id));
+    }
+    const activeSequence = new Map<string, number>();
+    if (hideForCustomer && this.projectCyclesService) {
+      const active = await this.projectCyclesService.statusByProject(items.map((p) => p.id));
+      for (const [projectId, row] of active) activeSequence.set(projectId, row.sequence);
+    }
+    for (const p of items) {
+      p.reportsLocked = !!p.orderId && held.has(p.orderId);
+      // The initial PDF is internal only; customers only ever get the final report.
+      if (hideForCustomer) {
+        p.initialReportUrl = null;
+        p.initialReportPublicId = null;
+        p.initialReportFileName = null;
+      }
+      // The holding installment belongs to the Initial report. A later released
+      // report keeps its own scores.
+      const liveIsInitial = (activeSequence.get(p.id) ?? 0) === 0;
+      if (hideForCustomer && p.reportsLocked && liveIsInitial) {
+        p.rollup = null;
+        p.scoresReady = false;
+        p.initialReportUrl = null;
+        p.initialReportPublicId = null;
+        p.initialReportFileName = null;
+        p.certifiedReportUrl = null;
+        p.certifiedReportPublicId = null;
+        p.certifiedReportFileName = null;
+      }
+    }
+  }
+
+  /** Customers cannot download final reports until the order is paid in full. Staff are never blocked. */
+  private async assertReportsReleased(project: Project, actor?: ActorUser | null) {
+    await this.assertOrderReportsReleased(project.orderId, actor);
+  }
+
+  private async assertOrderReportsReleased(orderId: string | null | undefined, actor?: ActorUser | null) {
+    if (!actor || !this.isCustomerRole(actor.role) || !orderId) return;
+    const order = await this.orderModel.findByPk(orderId, {
+      attributes: ['id', 'status', 'amountPaid'],
+    });
+    if (orderHoldsReports(order)) {
+      throw new ForbiddenException(
+        'Your final report will be available once the second installment is received.',
+      );
+    }
+  }
+
+  /**
+   * When a frozen cycle is requested, its own PDF is used.
+   * Returns null to mean "use the live project columns".
+   */
+  private async cycleReportPointer(
+    project: Project,
+    cycleId: string | null | undefined,
+    kind: 'initial' | 'detailed',
+    actor?: ActorUser | null,
+  ): Promise<{ publicId: string | null; fileName: string | null; sequence: number } | null> {
+    if (!cycleId || !this.projectCyclesService) {
+      await this.assertReportsReleased(project, actor);
+      return null;
+    }
+    const pointer = await this.projectCyclesService.reportPointer(project.id, cycleId, kind);
+    if (!pointer.frozen) {
+      await this.assertReportsReleased(project, actor);
+      return null;
+    }
+    await this.assertOrderReportsReleased(pointer.orderId || project.orderId, actor);
+    return { publicId: pointer.publicId, fileName: pointer.fileName, sequence: pointer.sequence };
+  }
+
+  private hideCustomerCycleFiles(json: any) {
+    const slots = json?.cycles?.slots;
+    if (!Array.isArray(slots)) return;
+    for (const slot of slots) {
+      const cycle = slot?.cycle;
+      if (!cycle) continue;
+      cycle.initialReportUrl = null;
+      cycle.initialReportPublicId = null;
+      cycle.initialReportFileName = null;
+      if (json.reportsLocked && slot.sequence === 0) {
+        cycle.certifiedReportUrl = null;
+        cycle.certifiedReportPublicId = null;
+        cycle.certifiedReportFileName = null;
+      }
+    }
+  }
+
+  async listCycles(projectId: string, actor?: ActorUser | null) {
+    const project = await this.findOne(projectId, actor);
+    return project.cycles || { activeCycleId: null, slots: [] };
+  }
+
+  async getCycle(projectId: string, cycleId: string, actor?: ActorUser | null) {
+    const project = await this.projectModel.findByPk(projectId);
+    if (!project || project.deleted) throw new NotFoundException(`Project ${projectId} not found`);
+    this.assertCustomerCanAccessProject(project, actor);
+    if (!this.projectCyclesService) throw new BadRequestException('Report cycles are not available.');
+    const detail = await this.projectCyclesService.getDetail(projectId, cycleId);
+    if (actor && this.isCustomerRole(actor.role)) {
+      detail.initialReportUrl = null;
+      detail.initialReportPublicId = null;
+      detail.initialReportFileName = null;
+      if (Number(detail.sequence) === 0 && project.orderId) {
+        const order = await this.orderModel.findByPk(project.orderId, {
+          attributes: ['id', 'status', 'amountPaid'],
+        });
+        if (orderHoldsReports(order)) {
+          detail.rollup = null;
+          detail.data = null;
+        }
+      }
+    }
+    return detail;
+  }
+
   assertCustomerCanAccessProject(project: Project | any, actor?: ActorUser | null) {
     if (!actor || !this.isCustomerRole(actor.role)) return;
     const ownerId = project.customerUserId;
@@ -121,17 +399,17 @@ export class ProjectsService {
   }
 
   private async findPaidOrdersForCustomer(customerUserId: string, customerEmail?: string) {
-    const where: any = { status: 'paid' };
-    if (customerEmail) {
-      where[Op.or] = [
-        { customerUserId },
-        { customerEmail: String(customerEmail).toLowerCase() },
-      ];
-    } else {
-      where.customerUserId = customerUserId;
-    }
+    // "Paid" = access granted: fully paid, or first installment recorded.
+    const owner: any = customerEmail
+      ? {
+          [Op.or]: [
+            { customerUserId },
+            { customerEmail: String(customerEmail).toLowerCase() },
+          ],
+        }
+      : { customerUserId };
     return this.orderModel.findAll({
-      where,
+      where: { [Op.and]: [ENTITLED_ORDER_WHERE, owner] },
       order: [
         ['paidAt', 'ASC'],
         ['createdAt', 'ASC'],
@@ -143,7 +421,7 @@ export class ProjectsService {
   async findOrderWithOpenSlot(customerUserId: string, customerEmail?: string): Promise<Order | null> {
     const paidOrders = await this.findPaidOrdersForCustomer(customerUserId, customerEmail);
     for (const order of paidOrders) {
-      const slots = projectSlotsForPackage(order.packageType);
+      const slots = projectSlotsForOrder(order);
       if (slots <= 0) continue;
       const used = await this.countForOrder(order.id);
       if (used < slots) return order;
@@ -155,7 +433,7 @@ export class ProjectsService {
     const paidOrders = await this.findPaidOrdersForCustomer(customerUserId, customerEmail);
     const orderIds = paidOrders.map((o) => o.id);
     const maxProjects = paidOrders.reduce(
-      (sum, o) => sum + projectSlotsForPackage(o.packageType),
+      (sum, o) => sum + projectSlotsForOrder(o),
       0,
     );
 
@@ -176,7 +454,7 @@ export class ProjectsService {
 
     const paidPackages: Array<{ orderId: string; orderNumber: string; packageType: string; packageName: string; slots: number; usedSlots: number; remainingSlots: number; }> = [];
     for (const o of paidOrders) {
-      const slots = projectSlotsForPackage(o.packageType);
+      const slots = projectSlotsForOrder(o);
       const usedSlots = await this.countForOrder(o.id);
       paidPackages.push({
         orderId: o.id,
@@ -215,7 +493,7 @@ export class ProjectsService {
   async resolveOrderIdForCustomerCreate( actor: ActorUser, requestedOrderId?: string | null ): Promise<string> {
     if (requestedOrderId) {
       const order = await this.orderModel.findByPk(requestedOrderId);
-      if (!order || order.status !== 'paid') {
+      if (!order || !orderIsEntitled(order)) {
         throw new BadRequestException('Selected order is not a paid package.');
       }
       const owns =
@@ -225,7 +503,7 @@ export class ProjectsService {
       if (!owns) {
         throw new ForbiddenException('You cannot create a project on this order.');
       }
-      const slots = projectSlotsForPackage(order.packageType);
+      const slots = projectSlotsForOrder(order);
       const used = await this.countForOrder(order.id);
       if (used >= slots) {
         throw new BadRequestException(`Order ${order.orderNumber} has no open project slots (${used}/${slots}).`);
@@ -292,8 +570,10 @@ export class ProjectsService {
         distinct: true,
       });
 
+      const data = rows.map((p) => this.formatProjectSummary(p));
+      await this.applyScoreVisibility(data, !!customerUserId);
       return {
-        data: rows.map((p) => this.formatProjectSummary(p)),
+        data,
         total: count,
         page: pageNum,
         limit: limitNum,
@@ -309,7 +589,9 @@ export class ProjectsService {
       order: [['createdAt', 'DESC'], ['id', 'DESC']],
     });
 
-    return projects.map((p) => this.formatProjectSummary(p));
+    const data = projects.map((p) => this.formatProjectSummary(p));
+    await this.applyScoreVisibility(data, !!customerUserId);
+    return data;
   }
 
   private normalizeProjectGeo(dto: {
@@ -354,6 +636,8 @@ export class ProjectsService {
         city,
         stateFips,
         placeFips,
+        county: null,
+        countyFips: null,
         locationConfirmed: confirmed,
       };
     }
@@ -396,6 +680,7 @@ export class ProjectsService {
     await this.scorecardCalcService.calculateAllRowsForProject(project.id).catch((err: unknown) => {
       console.error('Error calculating scorecard for new project:', getErrorMessage(err));
     });
+    await this.projectCyclesService?.ensureInitial(project.id);
     return this.findOne(project.id);
   }
 
@@ -412,7 +697,14 @@ export class ProjectsService {
     });
     if (!project) throw new NotFoundException(`Project with ID ${id} not found`);
     this.assertCustomerCanAccessProject(project, actor);
-    return this.formatProject(project);
+    const json = this.formatProject(project);
+    const hideForCustomer = !!actor && this.isCustomerRole(actor.role);
+    await this.applyScoreVisibility([json], hideForCustomer);
+    if (this.projectCyclesService) {
+      json.cycles = await this.projectCyclesService.listForProject(project.id);
+      if (hideForCustomer) this.hideCustomerCycleFiles(json);
+    }
+    return json;
   }
 
   async update(id: string, dto: UpdateProjectDto): Promise<any> {

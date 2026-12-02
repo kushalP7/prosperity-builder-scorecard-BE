@@ -29,7 +29,7 @@ export class InquiriesController {
   @Post()
   @HttpCode(HttpStatus.CREATED)
   @UsePipes(new ValidationPipe({ transform: true, whitelist: true }))
-  @ApiOperation({ summary: 'Submit an enterprise customer inquiry' })
+  @ApiOperation({ summary: 'Submit an enterprise client inquiry' })
   async createInquiry(@Body() dto: CreateInquiryDto) {
     return this.inquiriesService.createInquiry(dto);
   }

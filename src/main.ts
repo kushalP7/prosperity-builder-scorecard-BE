@@ -68,8 +68,8 @@ async function bootstrap() {
     origin: corsOrigins ?? '*',
     methods: 'GET,HEAD,PUT,PATCH,POST,DELETE,OPTIONS',
     credentials: true,
-    // Lets the browser read the retry delay on 429 responses
-    exposedHeaders: ['Retry-After'],
+    // Lets the browser read retry delays and attachment filenames on cross-origin responses
+    exposedHeaders: ['Retry-After', 'Content-Disposition'],
   });
 
   // Global Interceptors & Filters

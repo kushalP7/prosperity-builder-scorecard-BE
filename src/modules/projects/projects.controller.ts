@@ -11,7 +11,9 @@ import {
   HttpStatus,
   UseGuards,
   ForbiddenException,
+  Res,
 } from '@nestjs/common';
+import type { Response } from 'express';
 import { ApiTags, ApiOperation, ApiQuery, ApiBearerAuth } from '@nestjs/swagger';
 import { ProjectsService } from './projects.service';
 import { CreateProjectDto, AssignSectionDto } from './dto/create-project.dto';
@@ -34,30 +36,36 @@ export class ProjectsController {
   }
 
   @Get()
-  @ApiOperation({ summary: 'Get projects (customers: own projects only)' })
+  @ApiOperation({ summary: 'Get projects (clients: own projects only)' })
   @ApiQuery({ name: 'search', required: false })
   @ApiQuery({ name: 'status', required: false, description: 'Filter by project status (e.g. PUBLISHED)' })
   @ApiQuery({ name: 'page', required: false, type: Number })
   @ApiQuery({ name: 'limit', required: false, type: Number })
+  @ApiQuery({
+    name: 'customerUserId',
+    required: false,
+    description: 'Staff only: filter projects owned by this client user id',
+  })
   async findAll(
     @CurrentUser() user: { id: string; email?: string; role?: string },
     @Query('search') search?: string,
     @Query('status') status?: string,
     @Query('page') page?: string,
     @Query('limit') limit?: string,
+    @Query('customerUserId') customerUserId?: string,
   ) {
     const result = await this.projectsService.findAll({
       search,
       status,
       page: page !== undefined && page !== '' ? parseInt(page, 10) : undefined,
       limit: limit !== undefined && limit !== '' ? parseInt(limit, 10) : undefined,
-      customerUserId: this.isCustomer(user?.role) ? user.id : undefined,
+      customerUserId: this.isCustomer(user?.role) ? user.id : customerUserId || undefined,
     });
     return { success: true, data: result };
   }
 
   @Post()
-  @ApiOperation({ summary: 'Create a new project (customers: within package slot allowance)' })
+  @ApiOperation({ summary: 'Create a new project (clients: within package slot allowance)' })
   async create(
     @CurrentUser() user: { id: string; email?: string; role?: string; name?: string },
     @Body() dto: CreateProjectDto,
@@ -81,6 +89,55 @@ export class ProjectsController {
     return { success: true, data: project };
   }
 
+  @Get(':id/initial-report/download')
+  @ApiOperation({ summary: 'Download the initial scorecard PDF as an attachment (owner or staff)' })
+  async downloadInitialReport(
+    @CurrentUser() user: { id: string; email?: string; role?: string },
+    @Param('id') id: string,
+    @Query('cycleId') cycleId: string | undefined,
+    @Res() res: Response,
+  ) {
+    const { buffer, filename } = await this.projectsService.getInitialReportPdf(id, user, cycleId);
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.setHeader('Content-Length', String(buffer.length));
+    res.end(buffer);
+  }
+
+  @Get(':id/detailed-report/download')
+  @ApiOperation({ summary: 'Download the detailed scorecard PDF as an attachment (owner or staff)' })
+  async downloadDetailedReport(
+    @CurrentUser() user: { id: string; email?: string; role?: string },
+    @Param('id') id: string,
+    @Query('cycleId') cycleId: string | undefined,
+    @Res() res: Response,
+  ) {
+    const { buffer, filename } = await this.projectsService.getDetailedReportPdf(id, user, cycleId);
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.setHeader('Content-Length', String(buffer.length));
+    res.end(buffer);
+  }
+
+  @Get(':id/cycles/:cycleId')
+  @ApiOperation({ summary: 'One report cycle, including a frozen snapshot when it is not the active report' })
+  async getCycle(
+    @CurrentUser() user: { id: string; email?: string; role?: string },
+    @Param('id') id: string,
+    @Param('cycleId') cycleId: string,
+  ) {
+    return this.projectsService.getCycle(id, cycleId, user);
+  }
+
+  @Get(':id/cycles')
+  @ApiOperation({ summary: 'Initial report and updates on this project' })
+  async listCycles(
+    @CurrentUser() user: { id: string; email?: string; role?: string },
+    @Param('id') id: string,
+  ) {
+    return this.projectsService.listCycles(id, user);
+  }
+
   @Get(':id')
   @ApiOperation({ summary: 'Get project by ID with assigned sections and data matrix' })
   async findOne(
@@ -92,7 +149,7 @@ export class ProjectsController {
   }
 
   @Patch(':id')
-  @ApiOperation({ summary: 'Update project settings or layout (customers: own projects, metadata only)' })
+  @ApiOperation({ summary: 'Update project settings or layout (clients: own projects, metadata only)' })
   async update(
     @CurrentUser() user: { id: string; email?: string; role?: string },
     @Param('id') id: string,
@@ -131,14 +188,16 @@ export class ProjectsController {
   @Post(':id/sections')
   @ApiOperation({
     summary: 'Assign published template section snapshot(s) to project',
-    description: 'Staff: any project. Customers: own projects only (catalog assign, no Section Maker edits).',
+    description: 'Super admin only.',
   })
   async assignSection(
     @CurrentUser() user: { id: string; email?: string; role?: string },
     @Param('id') id: string,
     @Body() dto: AssignSectionDto,
   ) {
-    // Ownership enforced inside findOne for customers
+    if (String(user?.role || '').toLowerCase() !== 'super_admin') {
+      throw new ForbiddenException('Only a super admin can assign sections to a project.');
+    }
     await this.projectsService.findOne(id, user);
     const sectionIds: string[] = dto.sectionIds && dto.sectionIds.length > 0
       ? dto.sectionIds
@@ -156,7 +215,7 @@ export class ProjectsController {
   ) {
     await this.projectsService.findOne(id, user);
     if (this.isCustomer(user?.role)) {
-      throw new ForbiddenException('Customers cannot edit scorecard matrix data.');
+      throw new ForbiddenException('Clients cannot edit scorecard matrix data.');
     }
     await this.projectsService.updateData(id, dto.updates);
     return { success: true, message: 'Project data updated successfully' };
@@ -202,7 +261,7 @@ export class ProjectsController {
     @Param('id') id: string,
   ) {
     if (this.isCustomer(user?.role)) {
-      throw new ForbiddenException('Customers cannot trigger recalculation / live API sync.');
+      throw new ForbiddenException('Clients cannot trigger recalculation / live API sync.');
     }
     await this.projectsService.findOne(id, user);
     const project = await this.projectsService.recalculate(id);
@@ -217,7 +276,7 @@ export class ProjectsController {
     @Param('id') id: string,
   ) {
     if (this.isCustomer(user?.role)) {
-      throw new ForbiddenException('Customers cannot delete projects.');
+      throw new ForbiddenException('Clients cannot delete projects.');
     }
     await this.projectsService.findOne(id, user);
     await this.projectsService.remove(id);

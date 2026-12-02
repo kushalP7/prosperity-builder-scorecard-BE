@@ -11,55 +11,79 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectModel } from '@nestjs/sequelize';
-import { Op } from 'sequelize';
+import { Op, QueryTypes } from 'sequelize';
 import * as path from 'path';
 import * as fs from 'fs';
 import { Order, OrderStatus, PackageType } from './entities/order.entity';
 import { PaymentAttempt } from './entities/payment-attempt.entity';
+import { OrderInstallment, InstallmentDueEvent } from './entities/order-installment.entity';
 import { CreateOrderDto } from './dto/create-order.dto';
 import { SettingsService } from '../settings/settings.service';
 import { ProjectsService } from '../projects/projects.service';
+import { ProjectCyclesService } from '../projects/project-cycles.service';
 import { UsersService } from '../users/users.service';
 import { EmailService } from '../../integrations/email/email.service';
 import { Project, ProjectStatus } from '../projects/entities/project.entity';
-import { projectSlotsForPackage } from '../../common/package-allowance';
+import { projectSlotsForOrder } from '../../common/package-allowance';
+import {
+  MAX_UPDATES_PER_INITIAL,
+  orderHoldsReports,
+  orderIsEntitled,
+  ENTITLED_ORDER_WHERE,
+} from '../../common/order-entitlement';
 import { timelineStepFromProjectStatus } from '../../common/order-timeline';
 import { getErrorMessage } from '../../common/errors';
 import { getFrontendBaseUrl } from '../../common/frontend-url';
 import {
-  buildInvoiceIssuedTemplate,
-  buildInvoiceIssuedText,
-  buildPaymentReceivedTemplate,
-  buildPaymentReceivedText,
+  buildOrderConfirmedTemplate,
+  buildOrderConfirmedText,
   buildPaymentReminderTemplate,
   buildPaymentReminderText,
   buildScorecardReportDeliveredTemplate,
   buildScorecardReportDeliveredText,
 } from '../../common/email-templates';
 import { buildInvoicePdf } from '../../common/invoice-pdf';
-import { buildReceiptPdf } from '../../common/receipt-pdf';
-
+import { getInvoiceCompany, getInvoiceVatRatePercent } from '../../common/invoice-config';
 type AuthUser = { id: string; email?: string; name?: string; role?: string };
 
 const STAFF_ROLES = new Set(['super_admin', 'project_lead']);
 
-const PACKAGE_META: Record<PackageType, { name: string; priceKey: 'reportPrice' | 'subscriptionPrice' | 'combinedPrice'; description: string }> = {
+/** Orderable packages. 'combined' is retired for now (commented out, not removed). */
+const PACKAGE_META: Partial<Record<PackageType, { name: string; priceKey: 'reportPrice' | 'subscriptionPrice' | 'combinedPrice'; description: string }>> = {
   scorecard_only: {
     name: 'Scorecard Only',
     priceKey: 'reportPrice',
-    description: 'One-time certified municipal scorecard assessment',
+    description: 'Initial scorecard report. Paid in two installments: half on order, half on delivery of the report.',
   },
   subscription: {
     name: 'Scorecard Subscription',
     priceKey: 'subscriptionPrice',
-    description: 'Ongoing scorecard platform access and updates',
+    description: `Scorecard update report: up to ${MAX_UPDATES_PER_INITIAL} per initial report, ordered whenever you choose. One invoice per update.`,
   },
-  combined: {
-    name: 'Combined Package',
-    priceKey: 'combinedPrice',
-    description: 'Scorecard plus subscription bundle',
-  },
+  // combined: {
+  //   name: 'Combined Package',
+  //   priceKey: 'combinedPrice',
+  //   description: 'Scorecard plus subscription bundle',
+  // },
 };
+
+/** Installment schedule per package: 'scorecard_only' splits in two, everything else is one payment. */
+const SPLIT_PACKAGES = new Set<PackageType>(['scorecard_only']);
+
+function buildSchedule(
+  packageType: PackageType,
+  totalAmount: number,
+): Array<{ sequence: number; amount: number; dueEvent: InstallmentDueEvent }> {
+  const totalCents = Math.round(Number(totalAmount || 0) * 100);
+  if (!SPLIT_PACKAGES.has(packageType)) {
+    return [{ sequence: 1, amount: totalCents / 100, dueEvent: 'on_order' }];
+  }
+  const firstCents = Math.ceil(totalCents / 2);
+  return [
+    { sequence: 1, amount: firstCents / 100, dueEvent: 'on_order' },
+    { sequence: 2, amount: (totalCents - firstCents) / 100, dueEvent: 'on_delivery' },
+  ];
+}
 
 @Injectable()
 export class OrdersService implements OnModuleInit {
@@ -68,10 +92,13 @@ export class OrdersService implements OnModuleInit {
   constructor(
     @InjectModel(Order) private readonly orderModel: typeof Order,
     @InjectModel(PaymentAttempt) private readonly attemptModel: typeof PaymentAttempt,
+    @InjectModel(OrderInstallment) private readonly installmentModel: typeof OrderInstallment,
     @InjectModel(Project) private readonly projectModel: typeof Project,
     private readonly settingsService: SettingsService,
     @Inject(forwardRef(() => ProjectsService))
     private readonly projectsService: ProjectsService,
+    @Inject(forwardRef(() => ProjectCyclesService))
+    private readonly projectCyclesService: ProjectCyclesService,
     private readonly usersService: UsersService,
     private readonly emailService: EmailService,
     private readonly configService: ConfigService,
@@ -118,19 +145,151 @@ export class OrdersService implements OnModuleInit {
     const settings = await this.settingsService.getSettings();
     const prices = settings.planPrices || {
       reportPrice: 15000,
-      subscriptionPrice: 36000,
+      subscriptionPrice: 12000,
       combinedPrice: 48000,
     };
 
     return (Object.keys(PACKAGE_META) as PackageType[]).map((key) => {
-      const meta = PACKAGE_META[key];
+      const meta = PACKAGE_META[key]!;
+      const amount = Number(prices[meta.priceKey] ?? 0);
       return {
         id: key,
         packageType: key,
         name: meta.name,
         description: meta.description,
-        amount: Number(prices[meta.priceKey] ?? 0),
+        amount,
         currency: 'USD',
+        /** Payment schedule shown at checkout (one invoice per installment). */
+        installments: buildSchedule(key, amount).map((s, _i, all) => ({
+          ...s,
+          label: this.installmentLabel(s.sequence, all.length),
+        })),
+      };
+    });
+  }
+
+  private installmentLabel(sequence: number, count: number): string {
+    return `Installment ${sequence} of ${count}`;
+  }
+
+  /** Ensure an order has its installment rows (legacy pending orders get theirs lazily). */
+  private async ensureInstallments(order: Order): Promise<OrderInstallment[]> {
+    const existing = await this.installmentModel.findAll({
+      where: { orderId: order.id },
+      order: [['sequence', 'ASC']],
+    });
+    if (existing.length > 0) return existing;
+    const schedule = buildSchedule(order.packageType, Number(order.amountDue));
+    const created: OrderInstallment[] = [];
+    for (const s of schedule) {
+      created.push(
+        await this.installmentModel.create({
+          orderId: order.id,
+          sequence: s.sequence,
+          amount: s.amount,
+          dueEvent: s.dueEvent,
+          status: 'pending',
+        } as any),
+      );
+    }
+    return created;
+  }
+
+  /** Drop unpaid installments and rebuild them (used when a pending order is re-requested). */
+  private async resetInstallments(order: Order): Promise<void> {
+    await this.installmentModel.destroy({ where: { orderId: order.id } });
+    await this.ensureInstallments(order);
+  }
+
+  private orderIncludes() {
+    return [
+      { model: PaymentAttempt, as: 'paymentAttempts' },
+      { model: OrderInstallment, as: 'installments' },
+    ];
+  }
+
+  /**
+   * Customer's initial-report projects that can still order updates (max 3 per initial report).
+   * Requires the initial order to be entitled (first installment recorded or paid).
+   */
+  async getUpdateEligibility(user: AuthUser) {
+    if (!user?.id) throw new UnauthorizedException('Authentication required.');
+    const email = String(user.email || '').trim().toLowerCase();
+
+    const ownerWhere: any[] = [{ customerUserId: user.id }];
+    if (email) ownerWhere.push({ clientEmail: email });
+
+    const projects = await this.projectModel.findAll({
+      where: {
+        deleted: { [Op.ne]: true },
+        orderId: { [Op.ne]: null },
+        [Op.or]: ownerWhere,
+      },
+      attributes: ['id', 'name', 'county', 'state', 'year', 'orderId', 'status'],
+      order: [['createdAt', 'ASC']],
+    });
+    if (projects.length === 0) return [];
+
+    const orderIds = Array.from(new Set(projects.map((p) => p.orderId as string)));
+    const initialOrders = await this.orderModel.findAll({
+      where: {
+        id: { [Op.in]: orderIds },
+        packageType: 'scorecard_only',
+        [Op.and]: [ENTITLED_ORDER_WHERE],
+      },
+    });
+    const initialById = new Map(initialOrders.map((o) => [o.id, o]));
+
+    const eligible = projects.filter((p) => initialById.has(p.orderId as string));
+    if (eligible.length === 0) return [];
+
+    const updateOrders = await this.orderModel.findAll({
+      where: {
+        packageType: 'subscription',
+        parentProjectId: { [Op.in]: eligible.map((p) => p.id) },
+        status: { [Op.in]: ['pending', 'paid'] },
+      },
+      attributes: ['parentProjectId', 'status', 'amountPaid'],
+    });
+    const usedByProject = new Map<string, number>();
+    const unpaidByProject = new Set<string>();
+    for (const o of updateOrders) {
+      const k = String(o.parentProjectId);
+      usedByProject.set(k, (usedByProject.get(k) || 0) + 1);
+      if (o.status === 'pending' && Number(o.amountPaid || 0) <= 0) unpaidByProject.add(k);
+    }
+
+    const cycleStatus = await this.projectCyclesService.statusByProject(eligible.map((p) => p.id));
+
+    return eligible.map((p) => {
+      const updatesUsed = usedByProject.get(p.id) || 0;
+      const latestStatus = cycleStatus.get(p.id)?.status || p.status;
+      const released = latestStatus === ProjectStatus.PUBLISHED;
+      const unpaid = unpaidByProject.has(p.id);
+      let updatesRemaining = Math.max(0, MAX_UPDATES_PER_INITIAL - updatesUsed);
+      let blockedReason: string | null = null;
+      if (updatesUsed >= MAX_UPDATES_PER_INITIAL) {
+        updatesRemaining = 0;
+        blockedReason = `All ${MAX_UPDATES_PER_INITIAL} updates for this project have already been ordered.`;
+      } else if (unpaid) {
+        updatesRemaining = 0;
+        blockedReason = 'An update order is already waiting for payment.';
+      } else if (!released) {
+        updatesRemaining = 0;
+        blockedReason = 'The previous report must be Released before the next update can be ordered.';
+      }
+      return {
+        projectId: p.id,
+        name: p.name,
+        county: p.county,
+        state: p.state,
+        year: p.year,
+        orderNumber: initialById.get(p.orderId as string)?.orderNumber,
+        updatesUsed,
+        updatesRemaining,
+        nextUpdateNumber: Math.min(MAX_UPDATES_PER_INITIAL, updatesUsed + 1),
+        maxUpdates: MAX_UPDATES_PER_INITIAL,
+        blockedReason,
       };
     });
   }
@@ -167,20 +326,53 @@ export class OrdersService implements OnModuleInit {
     const email = String(user.email).trim().toLowerCase();
     const name = (dto.customerName || user.name || '').trim();
     if (name.length < 2) {
-      throw new BadRequestException('Customer name is required.');
+      throw new BadRequestException('Client name is required.');
     }
-    const organization = dto.organization?.trim() || null;
+    let organization = dto.organization?.trim() || null;
     const customerUserId = user.id;
     const provider = 'invoice';
+
+    // Subscription = a scorecard "update": only for a project whose initial report was ordered,
+    // up to MAX_UPDATES_PER_INITIAL per initial report, one invoice per update.
+    let parentProjectId: string | null = null;
+    let updateNumber: number | null = null;
+    if (dto.packageType === 'subscription') {
+      if (!dto.parentProjectId) {
+        throw new BadRequestException('Choose the project you want to order an update for.');
+      }
+      const eligibility = await this.getUpdateEligibility(user);
+      const target = eligibility.find((e) => e.projectId === dto.parentProjectId);
+      if (!target) {
+        throw new BadRequestException(
+          'Updates can only be ordered for a project whose initial report has been ordered.',
+        );
+      }
+      parentProjectId = target.projectId;
+      updateNumber = target.updatesUsed + 1;
+    }
 
     const existing = await this.orderModel.findOne({
       where: {
         packageType: dto.packageType,
+        parentProjectId,
+        // Never recycle an order that already has a recorded installment.
+        amountPaid: 0,
         status: { [Op.in]: ['pending', 'failed'] },
         [Op.or]: [{ customerUserId }, { customerEmail: email }],
       },
       order: [['updatedAt', 'DESC']],
     });
+
+    if (parentProjectId && !existing) {
+      const target = (await this.getUpdateEligibility(user)).find((e) => e.projectId === parentProjectId);
+      if (!target || target.updatesRemaining <= 0) {
+        throw new BadRequestException(
+          target?.blockedReason ||
+            `All ${MAX_UPDATES_PER_INITIAL} updates for this project have already been ordered.`,
+        );
+      }
+      if (!organization) organization = `${target.name} - Subsequent Report ${updateNumber}`;
+    }
 
     let order: Order;
     if (existing) {
@@ -191,12 +383,14 @@ export class OrdersService implements OnModuleInit {
         status: 'pending' as OrderStatus,
         customerName: name,
         customerEmail: email,
-        organization,
+        organization: organization ?? existing.organization,
         customerUserId,
         provider,
         stripePaymentIntentId: null,
+        updateNumber: existing.updateNumber ?? updateNumber,
       });
       order = existing;
+      await this.resetInstallments(order);
     } else {
       order = await this.orderModel.create({
         orderNumber: await this.nextOrderNumber(),
@@ -210,26 +404,30 @@ export class OrdersService implements OnModuleInit {
         organization,
         customerUserId,
         provider,
+        parentProjectId,
+        updateNumber,
       } as any);
+      await this.ensureInstallments(order);
     }
 
-    await this.sendInvoiceEmail(order);
-    const formatted = this.formatOrder(order);
+    // No email here: an invoice is sent each time an admin records an installment as paid.
+    const fresh = await this.orderModel.findByPk(order.id, { include: this.orderIncludes() });
+    const formatted = this.formatOrder(fresh || order);
     return {
       ...formatted,
-      invoiceSent: true,
-      message:
-        'Invoice emailed. Order stays pending until Rose Associates records payment.',
+      message: 'Your order request was sent successfully. Our team will review it shortly.',
     };
   }
 
   async findOneForUser(id: string, user: AuthUser) {
     const order = await this.orderModel.findByPk(id, {
-      include: [{ model: PaymentAttempt, as: 'paymentAttempts' }],
+      include: this.orderIncludes(),
     });
     if (!order) throw new NotFoundException(`Order ${id} not found`);
     this.assertOwner(order, user);
-    const [formatted] = await this.formatOrdersWithCustomerProjects([order]);
+    const [formatted] = await this.formatOrdersWithCustomerProjects([order], {
+      forCustomer: !this.isStaff(user),
+    });
     return formatted;
   }
 
@@ -245,15 +443,15 @@ export class OrdersService implements OnModuleInit {
     }
 
     const paidOrders = await this.orderModel.findAll({
-      where: { status: 'paid', customerEmail: String(opts.customerEmail).toLowerCase() },
+      where: { [Op.and]: [ENTITLED_ORDER_WHERE, { customerEmail: String(opts.customerEmail).toLowerCase() }] },
       order: [['paidAt', 'ASC']],
     });
-    const maxProjects = paidOrders.reduce((sum, o) => sum + projectSlotsForPackage(o.packageType), 0);
+    const maxProjects = paidOrders.reduce((sum, o) => sum + projectSlotsForOrder(o), 0);
     const orderIds = paidOrders.map((o) => o.id);
     const usedProjects = orderIds.length > 0 ? await this.projectModel.count({ where: { orderId: { [Op.in]: orderIds }, deleted: { [Op.ne]: true } }, }) : 0;
     const paidPackages = [];
     for (const o of paidOrders) {
-      const slots = projectSlotsForPackage(o.packageType);
+      const slots = projectSlotsForOrder(o);
       const usedSlots = await this.projectsService.countForOrder(o.id);
       paidPackages.push({
         orderId: o.id,
@@ -291,18 +489,19 @@ export class OrdersService implements OnModuleInit {
     }
     const orders = await this.orderModel.findAll({
       where,
-      include: [{ model: PaymentAttempt, as: 'paymentAttempts' }],
+      include: this.orderIncludes(),
       order: [['createdAt', 'DESC']],
     });
-    return this.formatOrdersWithCustomerProjects(orders);
+    return this.formatOrdersWithCustomerProjects(orders, { forCustomer: true });
   }
 
   async findAll(options?: { status?: string; search?: string; page?: number; limit?: number; }) {
     const where: any = {};
     const allowedStatuses = new Set(['pending', 'paid', 'failed', 'refunded']);
-    if (options?.status && options.status !== 'all' && allowedStatuses.has(options.status)) {
-      where.status = options.status;
-    }
+    const statusFilter =
+      options?.status && options.status !== 'all' && allowedStatuses.has(options.status)
+        ? options.status
+        : null;
     if (options?.search?.trim()) {
       const s = `%${options.search.trim()}%`;
       where[Op.or] = [
@@ -318,26 +517,212 @@ export class OrdersService implements OnModuleInit {
     const limitNum = Math.max(1, Number(options?.limit) || 5);
     const offset = (pageNum - 1) * limitNum;
 
-    const { rows, count } = await this.orderModel.findAndCountAll({
+    const matched = await this.orderModel.findAll({
       where,
-      include: [{ model: PaymentAttempt, as: 'paymentAttempts' }],
+      include: this.orderIncludes(),
       order: [['createdAt', 'DESC']],
-      limit: limitNum,
-      offset,
-      distinct: true,
     });
-
-    const data = await this.formatOrdersWithCustomerProjects(rows);
+    const familyOrders = await this.withFamilySiblings(matched);
+    const formatted = await this.formatOrdersWithCustomerProjects(familyOrders);
+    const matchedIds = new Set(matched.map((o) => o.id));
+    let families = this.groupOrderFamilies(formatted, matchedIds);
+    if (statusFilter) {
+      families = families.filter((f) => String(f.status) === statusFilter);
+    }
+    families.sort((a, b) => {
+      const ta = new Date(a.createdAt || 0).getTime();
+      const tb = new Date(b.createdAt || 0).getTime();
+      return tb - ta;
+    });
+    const page = families.slice(offset, offset + limitNum);
+    await this.attachPreviousCycles(page);
     const summary = await this.buildOrdersSummary(options?.search);
 
     return {
-      data,
-      total: count,
+      data: page,
+      total: families.length,
       page: pageNum,
       limit: limitNum,
-      totalPages: Math.ceil(count / limitNum) || 1,
+      totalPages: Math.ceil(families.length / limitNum) || 1,
       summary,
     };
+  }
+
+  /** Pull the rest of a parent/update family so a search hit still groups with its invoices. */
+  private async withFamilySiblings(matched: Order[]): Promise<Order[]> {
+    if (matched.length === 0) return [];
+    const parentIds = new Set<string>();
+    for (const o of matched) {
+      if (o.parentProjectId) parentIds.add(o.parentProjectId);
+    }
+    const linked = await this.projectModel.findAll({
+      where: { orderId: { [Op.in]: matched.map((o) => o.id) }, deleted: { [Op.ne]: true } },
+      attributes: ['id', 'orderId'],
+    });
+    for (const p of linked) parentIds.add(p.id);
+    if (parentIds.size === 0) return matched;
+
+    const parents = await this.projectModel.findAll({
+      where: { id: { [Op.in]: [...parentIds] }, deleted: { [Op.ne]: true } },
+      attributes: ['id', 'orderId'],
+    });
+    const initialOrderIds = parents.map((p) => p.orderId).filter(Boolean) as string[];
+    const or: any[] = [{ parentProjectId: { [Op.in]: [...parentIds] } }];
+    if (initialOrderIds.length > 0) or.push({ id: { [Op.in]: initialOrderIds } });
+    const siblings = await this.orderModel.findAll({
+      where: { [Op.or]: or },
+      include: this.orderIncludes(),
+    });
+    const byId = new Map<string, Order>();
+    for (const o of [...matched, ...siblings]) byId.set(o.id, o);
+    return [...byId.values()];
+  }
+
+  /**
+   * One row per parent project once an update invoice exists.
+   * Update orders that already created their own project stay separate.
+   * A single invoice is returned unchanged.
+   */
+  private groupOrderFamilies(orders: any[], matchedIds: Set<string>): any[] {
+    const groups = new Map<string, any[]>();
+    for (const order of orders) {
+      const ownProjects = order.customerProjects || [];
+      let key: string;
+      if (order.parentProjectId && ownProjects.length === 0) key = `project:${order.parentProjectId}`;
+      else if (!order.parentProjectId && ownProjects.length > 0) key = `project:${ownProjects[0].id}`;
+      else key = `order:${order.id}`;
+      const list = groups.get(key) || [];
+      list.push(order);
+      groups.set(key, list);
+    }
+
+    const families: any[] = [];
+    for (const [key, members] of groups) {
+      if (!members.some((m) => matchedIds.has(m.id))) continue;
+      if (members.length < 2 || !key.startsWith('project:')) {
+        for (const member of members) {
+          if (matchedIds.has(member.id)) families.push(member);
+        }
+        continue;
+      }
+      const sorted = [...members].sort((a, b) => {
+        const ua = a.updateNumber || 0;
+        const ub = b.updateNumber || 0;
+        if (ua !== ub) return ua - ub;
+        return new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime();
+      });
+      const unpaid = [...sorted].reverse().find((m) => {
+        const status = String(m.status || '');
+        return (status === 'pending' || status === 'failed') && Number(m.amountPaid || 0) < Number(m.amountDue || 0);
+      });
+      const paidUpdates = sorted.filter((m) => m.updateNumber && Number(m.amountPaid || 0) > 0);
+      const active = unpaid || paidUpdates[paidUpdates.length - 1] || sorted[sorted.length - 1];
+      const entitled = active.status === 'paid' || Number(active.amountPaid || 0) > 0;
+      const initial = sorted.find((m) => !m.updateNumber) || sorted[0];
+      const parentProject = (initial.customerProjects || [])[0] || null;
+      const timelineStep = entitled
+        ? timelineStepFromProjectStatus(parentProject?.status, true)
+        : 1;
+      const amountDue = sorted.reduce((sum, m) => sum + Number(m.amountDue || 0), 0);
+      const amountPaid = sorted.reduce((sum, m) => sum + Number(m.amountPaid || 0), 0);
+      const parentName = parentProject?.name || active.projectName;
+      const cycleName = active.updateNumber
+        ? `${parentName} · Subsequent Report ${active.updateNumber}`
+        : parentName;
+      families.push({
+        ...active,
+        amountDue,
+        amountPaid,
+        timelineStep,
+        projectName: parentName,
+        organization: parentName || active.organization,
+        packageName: `${sorted.length} invoices`,
+        packageSlots: MAX_UPDATES_PER_INITIAL,
+        projectsUsed: sorted.filter((m) => m.updateNumber).length,
+        customerProjects: parentProject
+          ? [{ ...parentProject, name: cycleName, timelineStep, status: entitled ? parentProject.status : parentProject.status }]
+          : [],
+        familyInvoices: sorted.map((m) => ({
+          id: m.id,
+          orderNumber: m.orderNumber,
+          invoiceLabel: m.updateNumber ? `Subsequent Report ${m.updateNumber}` : 'Initial report',
+          packageName: m.packageName,
+          packageType: m.packageType,
+          amountDue: Number(m.amountDue || 0),
+          amountPaid: Number(m.amountPaid || 0),
+          status: m.status,
+          createdAt: m.createdAt,
+          paidAt: m.paidAt,
+          updateNumber: m.updateNumber ?? null,
+          installments: m.installments || [],
+          paymentAttempts: m.paymentAttempts || [],
+          reminderSentCount: m.reminderSentCount || 0,
+          customerName: m.customerName,
+          customerEmail: m.customerEmail,
+          organization: m.organization,
+        })),
+      });
+    }
+    return families;
+  }
+
+  /** Earlier reports on a grouped family, for the orders child table. */
+  private async attachPreviousCycles(families: any[]) {
+    const projectIds = families
+      .map((family) => family.customerProjects?.[0]?.id)
+      .filter(Boolean);
+    if (projectIds.length === 0) return;
+    const byProject = await this.projectCyclesService.previousByProject(projectIds);
+    for (const family of families) {
+      const project = family.customerProjects?.[0];
+      if (!project?.id) {
+        family.previousCycles = [];
+        continue;
+      }
+      const parentName = String(family.projectName || project.name || 'Project').replace(
+        / · (?:Update|Subsequent Report) \d+$/,
+        '',
+      );
+      const headerIsUnopenedUpdate =
+        (String(family.status || '') === 'pending' || String(family.status || '') === 'failed') &&
+        Number(family.updateNumber || 0) > 0;
+      const cycles = (byProject.get(project.id) || []).filter((cycle) => {
+        if (cycle.frozen) return true;
+        return headerIsUnopenedUpdate && cycle.sequence < Number(family.updateNumber || 0);
+      });
+      family.previousCycles = cycles.map((cycle) => {
+        const stillLive = !cycle.frozen;
+        return {
+          id: cycle.id,
+          projectId: project.id,
+          sequence: cycle.sequence,
+          label: cycle.label,
+          name: `${parentName} · ${cycle.label}`,
+          status: cycle.status,
+          frozen: cycle.frozen,
+          timelineStep: cycle.timelineStep,
+          county: project.county,
+          state: project.state,
+          year: project.year,
+          orderId: cycle.orderId,
+          hasCertifiedReport: stillLive
+            ? Boolean(String(project.certifiedReportUrl || '').trim())
+            : cycle.hasCertifiedReport,
+          certifiedReportFileName: stillLive
+            ? project.certifiedReportFileName || null
+            : cycle.certifiedReportFileName,
+          certifiedReportUploadedAt: stillLive
+            ? project.certifiedReportUploadedAt || null
+            : cycle.certifiedReportUploadedAt,
+          ingestionCompletedAt: stillLive
+            ? project.ingestionCompletedAt || null
+            : cycle.ingestionCompletedAt,
+          scoreCalculatedAt: stillLive
+            ? project.scoreCalculatedAt || null
+            : cycle.scoreCalculatedAt,
+        };
+      });
+    }
   }
 
   private async buildOrdersSummary(search?: string) {
@@ -387,7 +772,7 @@ export class OrdersService implements OnModuleInit {
 
   async findOne(id: string) {
     const order = await this.orderModel.findByPk(id, {
-      include: [{ model: PaymentAttempt, as: 'paymentAttempts' }],
+      include: this.orderIncludes(),
     });
     if (!order) throw new NotFoundException(`Order ${id} not found`);
     const [formatted] = await this.formatOrdersWithCustomerProjects([order]);
@@ -395,7 +780,10 @@ export class OrdersService implements OnModuleInit {
   }
 
   /** Attach projects that belong to each order via Projects.orderId. */
-  private async formatOrdersWithCustomerProjects(orders: Order[]) {
+  private async formatOrdersWithCustomerProjects(
+    orders: Order[],
+    opts: { forCustomer?: boolean } = {},
+  ) {
     if (orders.length === 0) return [];
 
     const orderIds = orders.map((o) => o.id);
@@ -427,6 +815,30 @@ export class OrdersService implements OnModuleInit {
       order: [['createdAt', 'ASC']],
     });
 
+    const submittedAtByProject = new Map<string, Date | null>();
+    const projectIds = projects.map((p) => p.id);
+    if (projectIds.length > 0) {
+      const rows = await this.projectModel.sequelize.query<{ projectId: string; submittedAt: Date | null }>(
+        `SELECT "projectId", "submittedAt" FROM "QuestionnaireSubmissions" WHERE "projectId" IN (:projectIds)`,
+        { replacements: { projectIds }, type: QueryTypes.SELECT },
+      );
+      for (const row of rows) submittedAtByProject.set(row.projectId, row.submittedAt);
+    }
+    const ingestionAtByProject = new Map<string, Date | null>();
+    const scoreAtByProject = new Map<string, Date | null>();
+    if (projectIds.length > 0) {
+      const syncRows = await this.projectModel.sequelize.query<{ projectId: string; syncedAt: Date | null }>(
+        `SELECT "projectId", MAX("updatedAt") AS "syncedAt" FROM "ExternalDataStaging" WHERE "projectId" IN (:projectIds) GROUP BY "projectId"`,
+        { replacements: { projectIds }, type: QueryTypes.SELECT },
+      );
+      for (const row of syncRows) ingestionAtByProject.set(row.projectId, row.syncedAt);
+      const scoreRows = await this.projectModel.sequelize.query<{ projectId: string; scoreCalculatedAt: Date | null }>(
+        `SELECT "projectId", "updatedAt" AS "scoreCalculatedAt" FROM "ScorecardRollups" WHERE "projectId" IN (:projectIds)`,
+        { replacements: { projectIds }, type: QueryTypes.SELECT },
+      );
+      for (const row of scoreRows) scoreAtByProject.set(row.projectId, row.scoreCalculatedAt);
+    }
+
     const byOrderId = new Map<string, typeof projects>();
     for (const p of projects) {
       if (!p.orderId) continue;
@@ -436,10 +848,13 @@ export class OrdersService implements OnModuleInit {
     }
 
     return orders.map((order) => {
-      const base = this.formatOrder(order);
-      const packageSlots = projectSlotsForPackage(order.packageType);
-      const paid = order.status === 'paid';
       const linked = byOrderId.get(order.id) || [];
+      const base = this.formatOrder(order, linked);
+      const packageSlots = projectSlotsForOrder(order);
+      // Access is granted from the first recorded installment, not only when fully paid.
+      const paid = orderIsEntitled(order);
+      const holdReports = orderHoldsReports(order);
+      const hideReportFiles = holdReports && Boolean(opts.forCustomer);
 
       const customerProjects = linked.map((p, idx) => {
         const timelineStep = timelineStepFromProjectStatus(p.status, paid);
@@ -453,12 +868,17 @@ export class OrdersService implements OnModuleInit {
           clientName: p.clientName,
           orderId: p.orderId || order.id,
           timelineStep,
-          initialReportUrl: p.initialReportUrl,
-          initialReportFileName: p.initialReportFileName,
+          reportsLocked: holdReports,
+          // The initial PDF is internal: never sent to customers.
+          initialReportUrl: opts.forCustomer ? null : p.initialReportUrl,
+          initialReportFileName: opts.forCustomer ? null : p.initialReportFileName,
           initialReportGeneratedAt: p.initialReportGeneratedAt,
-          certifiedReportUrl: p.certifiedReportUrl,
-          certifiedReportFileName: p.certifiedReportFileName,
+          certifiedReportUrl: hideReportFiles ? null : p.certifiedReportUrl,
+          certifiedReportFileName: hideReportFiles ? null : p.certifiedReportFileName,
           certifiedReportUploadedAt: p.certifiedReportUploadedAt,
+          intakeSubmittedAt: submittedAtByProject.get(p.id) || null,
+          ingestionCompletedAt: ingestionAtByProject.get(p.id) || null,
+          scoreCalculatedAt: scoreAtByProject.get(p.id) || null,
           createdAt: p.createdAt,
           updatedAt: p.updatedAt,
           isPrimary: idx === 0,
@@ -493,7 +913,8 @@ export class OrdersService implements OnModuleInit {
     });
 
     for (const order of paidOrders) {
-      const slots = projectSlotsForPackage(order.packageType);
+      if (order.parentProjectId) continue; // update orders never adopt unlinked projects
+      const slots = projectSlotsForOrder(order);
       if (slots <= 0) continue;
       let used = await this.projectsService.countForOrder(order.id);
       if (used >= slots) continue;
@@ -533,9 +954,20 @@ export class OrdersService implements OnModuleInit {
     return { linkedFromSlots };
   }
 
-  async finalizePaidOrder( orderId: string, meta: { provider: string; method: string; reference: string; cardLast4?: string | null; } ) {
+  /**
+   * Record the next unpaid installment of an order as paid (offline invoice / mail check).
+   * - First installment: grants access and creates the client's project. The order stays 'pending'
+   *   while installments remain (there is no "partially paid" status).
+   * - Last installment: the order becomes 'paid' and any held reports are released to the customer.
+   * Every recorded installment emails its own paid invoice.
+   */
+  async finalizePaidOrder(
+    orderId: string,
+    meta: { provider: string; method: string; reference: string; cardLast4?: string | null },
+    options?: { sendInvoice?: boolean },
+  ) {
     const order = await this.orderModel.findByPk(orderId, {
-      include: [{ model: PaymentAttempt, as: 'paymentAttempts' }],
+      include: this.orderIncludes(),
     });
     if (!order) throw new NotFoundException(`Order ${orderId} not found`);
 
@@ -556,53 +988,88 @@ export class OrdersService implements OnModuleInit {
       throw new BadRequestException('Order was refunded and cannot be charged again.');
     }
 
-    const priorSuccess = await this.attemptModel.findOne({
-      where: { orderId: order.id, status: 'succeeded', reference: meta.reference },
-    });
+    const installments = await this.ensureInstallments(order);
+    const next = installments.find((i) => i.status === 'pending');
+    if (!next) {
+      throw new BadRequestException('All installments on this order are already recorded.');
+    }
+    const installmentCount = installments.length;
+    const isFirstPayment = !installments.some((i) => i.status === 'paid');
 
-    let attempt = priorSuccess;
+    if (order.parentProjectId && isFirstPayment) {
+      const existingCycle = await this.projectCyclesService.findByOrderId(order.id);
+      if (!existingCycle) {
+        await this.projectCyclesService.assertCanOpenUpdate(order.parentProjectId);
+      }
+    }
+
+    const reference =
+      installmentCount > 1 ? `${meta.reference}-I${next.sequence}` : meta.reference;
+    let attempt = await this.attemptModel.findOne({
+      where: { orderId: order.id, status: 'succeeded', reference },
+    });
     if (!attempt) {
       attempt = await this.attemptModel.create({
         orderId: order.id,
-        amount: order.amountDue,
+        amount: next.amount,
         status: 'succeeded',
         provider: meta.provider,
         method: meta.method,
         cardLast4: meta.cardLast4 || null,
-        reference: meta.reference,
+        reference,
       } as any);
     }
 
+    const paidAt = new Date();
+    await next.update({ status: 'paid', paidAt, paymentAttemptId: attempt.id });
+
+    const paidTotal = installments
+      .filter((i) => i.status === 'paid')
+      .reduce((sum, i) => sum + Number(i.amount), 0);
+    const remainingInstallments = installments.filter((i) => i.status === 'pending');
+    const isFinal = remainingInstallments.length === 0;
+    const remainingAmount = Math.max(0, Number(order.amountDue) - paidTotal);
+
     await order.update({
-      status: 'paid' as OrderStatus,
-      amountPaid: order.amountDue,
-      paidAt: new Date(),
+      status: (isFinal ? 'paid' : 'pending') as OrderStatus,
+      amountPaid: paidTotal,
+      paidAt: isFinal ? paidAt : order.paidAt,
       provider: meta.provider,
     });
 
     let ownerUserId = order.customerUserId || null;
-    try {
-      const entitled = await this.usersService.activateSubscriptionByEmail(
-        order.customerEmail,
-        order.packageType,
-        order.customerUserId,
-      );
-      if (entitled) {
-        ownerUserId = entitled.id;
-        if (!order.customerUserId) {
-          await order.update({ customerUserId: entitled.id });
+    if (isFirstPayment) {
+      try {
+        const entitled = await this.usersService.activateSubscriptionByEmail(
+          order.customerEmail,
+          order.packageType,
+          order.customerUserId,
+        );
+        if (entitled) {
+          ownerUserId = entitled.id;
+          if (!order.customerUserId) {
+            await order.update({ customerUserId: entitled.id });
+          }
         }
+      } catch (err: unknown) {
+        this.logger.warn(`Subscription entitlement soft-failed for ${order.customerEmail}: ${getErrorMessage(err)}`);
       }
-    } catch (err: unknown) {
-      this.logger.warn(`Subscription entitlement soft-failed for ${order.customerEmail}: ${getErrorMessage(err)}`);
     }
 
     let project: any = null;
     let projectSkippedReason: string | null = null;
+    let openedUpdateCycle = false;
     try {
-      const slots = projectSlotsForPackage(order.packageType);
+      if (order.parentProjectId) {
+        if (isFirstPayment) {
+          await this.projectCyclesService.openUpdateCycle(order.parentProjectId, order.id);
+          openedUpdateCycle = true;
+        }
+        project = await this.projectsService.findOne(order.parentProjectId);
+      }
+      const slots = projectSlotsForOrder(order);
       const usedOnOrder = await this.projectsService.countForOrder(order.id);
-      if (usedOnOrder === 0 && slots > 0) {
+      if (!order.parentProjectId && usedOnOrder === 0 && slots > 0) {
         const seedName = order.organization?.trim()
           ? order.organization.trim()
           : `${order.packageName} - ${order.customerName}`;
@@ -620,6 +1087,26 @@ export class OrdersService implements OnModuleInit {
           }
         }
 
+        // Update orders reuse the initial project's location.
+        let geo: Record<string, any> = {};
+        if (order.parentProjectId) {
+          const parent = await this.projectModel.findByPk(order.parentProjectId);
+          if (parent) {
+            seedJurisdiction =
+              String(parent.jurisdictionType || '').toUpperCase() === 'CITY' ? 'CITY' : 'COUNTY';
+            if (parent.locationConfirmed) {
+              geo = {
+                state: parent.state,
+                county: parent.county,
+                city: parent.city || undefined,
+                stateFips: parent.stateFips,
+                countyFips: parent.countyFips,
+                placeFips: parent.placeFips || undefined,
+              };
+            }
+          }
+        }
+
         project = await this.projectsService.create({
           name: seedName,
           clientName: order.customerName,
@@ -629,7 +1116,8 @@ export class OrdersService implements OnModuleInit {
           packageType: order.packageName,
           orderId: order.id,
           jurisdictionType: seedJurisdiction,
-          locationConfirmed: false,
+          locationConfirmed: Object.keys(geo).length > 0,
+          ...geo,
         } as any);
 
         await this.projectsService.update(project.id, {
@@ -642,10 +1130,10 @@ export class OrdersService implements OnModuleInit {
         } as any);
 
         project = await this.projectsService.findOne(project.id);
-      } else if (usedOnOrder >= slots && slots > 0) {
+      } else if (!order.parentProjectId && isFirstPayment && usedOnOrder >= slots && slots > 0) {
         projectSkippedReason = `Project slot limit reached for ${order.orderNumber} (${usedOnOrder}/${slots}). Payment recorded.`;
         this.logger.warn(projectSkippedReason);
-      } else if (usedOnOrder > 0) {
+      } else if (!order.parentProjectId && usedOnOrder > 0) {
         const existing = await this.projectModel.findOne({
           where: { orderId: order.id, deleted: { [Op.ne]: true } },
           order: [['createdAt', 'ASC']],
@@ -658,67 +1146,69 @@ export class OrdersService implements OnModuleInit {
       this.logger.error(`Failed to create project after payment for order ${order.id}: ${getErrorMessage(err)}`);
     }
 
-    this.sendPaymentReceivedEmail(order, attempt).catch((err: unknown) => {
-      this.logger.warn(`Payment email soft-failed for ${order.customerEmail}: ${getErrorMessage(err)}`);
-    });
+    const sendInvoice = options?.sendInvoice !== false;
+    if (sendInvoice) {
+      this.sendOrderConfirmedEmail(order, attempt, next, {
+        installmentCount,
+        isFinal,
+        isFirstPayment,
+        remainingAmount,
+      }).catch((err: unknown) => {
+        this.logger.warn(`Order confirmation email soft-failed for ${order.customerEmail}: ${getErrorMessage(err)}`);
+      });
+    }
+
+    // Final installment after earlier ones: the held report(s) can now go to the customer.
+    if (isFinal && !isFirstPayment) {
+      this.releaseHeldReports(order).catch((err: unknown) => {
+        this.logger.warn(`Report release soft-failed for order ${order.orderNumber}: ${getErrorMessage(err)}`);
+      });
+    }
+
+    const money = (n: number) => n.toLocaleString('en-US', { style: 'currency', currency: 'USD' });
+    const invoiceNote = sendInvoice ? 'Invoice emailed' : 'Invoice was not emailed';
+    let message: string;
+    if (projectSkippedReason) {
+      message = projectSkippedReason;
+    } else if (openedUpdateCycle) {
+      message = `Payment recorded. ${invoiceNote} and the update questionnaire is open on the existing project.`;
+    } else if (order.parentProjectId && isFirstPayment) {
+      message = 'Payment recorded, but the update questionnaire could not be opened. The previous report must be Released.';
+    } else if (installmentCount === 1) {
+      message = `Payment recorded. ${invoiceNote} and project created.`;
+    } else if (isFinal) {
+      message = 'Final installment recorded. Order paid in full and the final report is released to the client.';
+    } else {
+      message = `${this.installmentLabel(next.sequence, installmentCount)} recorded (${money(Number(next.amount))}). ${invoiceNote} and project created. ${money(remainingAmount)} remains due on report delivery.`;
+    }
 
     return {
       order: await this.findOne(order.id),
       project,
       paymentAttempt: attempt.toJSON(),
-      message: projectSkippedReason || 'Full payment received. Project created successfully.',
+      message,
     };
   }
 
-  /** Owner or staff: branded PDF receipt for a payment attempt. */
-  async getPaymentReceiptPdf(orderId: string, attemptId: string, user: AuthUser) {
-    const order = await this.orderModel.findByPk(orderId, {
-      include: [{ model: PaymentAttempt, as: 'paymentAttempts' }],
+  /** After the final installment: email any already-published report(s) that were held back. */
+  private async releaseHeldReports(order: Order) {
+    const projects = await this.projectModel.findAll({
+      where: {
+        orderId: order.id,
+        deleted: { [Op.ne]: true },
+        status: ProjectStatus.PUBLISHED,
+      },
     });
-    if (!order) throw new NotFoundException(`Order ${orderId} not found`);
-    this.assertOwner(order, user);
-
-    const attempt =
-      (order.paymentAttempts || []).find((a) => a.id === attemptId) ||
-      (await this.attemptModel.findOne({ where: { id: attemptId, orderId } }));
-    if (!attempt) {
-      throw new NotFoundException(`Payment attempt ${attemptId} not found for this order.`);
+    // Customers only receive the final (detailed) report; the initial PDF is internal.
+    for (const p of projects) {
+      if (String(p.certifiedReportUrl || '').trim()) {
+        await this.sendCertifiedReportEmail(p.id, { orderId: order.id, reportKind: 'detailed' });
+      }
     }
-
-    const method = `${attempt.method || 'Payment'}${
-      attempt.cardLast4 ? ` •••• ${attempt.cardLast4}` : ''
-    }`;
-    const paidAt = attempt.createdAt
-      ? new Date(attempt.createdAt).toLocaleDateString('en-US', {
-          month: 'short',
-          day: 'numeric',
-          year: 'numeric',
-        })
-      : '—';
-    const statusRaw = String(attempt.status || '').toLowerCase();
-    const status =
-      statusRaw === 'succeeded' ? 'Succeeded' : statusRaw === 'refunded' ? 'Refunded' : attempt.status || '—';
-
-    const buffer = await buildReceiptPdf({
-      orderNumber: order.orderNumber,
-      paidAt,
-      customerName: order.customerName,
-      customerEmail: order.customerEmail,
-      packageName: order.packageName,
-      method,
-      reference: attempt.reference || '—',
-      status,
-      amountPaid: Number(attempt.amount),
-    });
-
-    return {
-      buffer,
-      filename: `Receipt-${order.orderNumber}.pdf`,
-    };
   }
 
-  /** Super admin only: record offline Invoice / mail check as paid (same unlock as card). */
-  async markPaid(orderId: string, user: AuthUser) {
+  /** Super admin only: record the next installment (offline invoice / mail check) as paid. Emails that installment's paid invoice. */
+  async markPaid(orderId: string, user: AuthUser, sendInvoice = true) {
     if (user?.role !== 'super_admin') {
       throw new ForbiddenException('Only a super admin can mark an invoice order as paid.');
     }
@@ -732,25 +1222,30 @@ export class OrdersService implements OnModuleInit {
     if (order.status === 'refunded') {
       throw new BadRequestException('Order was refunded and cannot be marked paid.');
     }
-    if (order.status !== 'pending' && order.status !== 'failed') {
+    if (!['pending', 'failed'].includes(order.status)) {
       throw new BadRequestException(`Order cannot be marked paid (status: ${order.status}).`);
     }
 
-    // Offline-only product: any unpaid order can be settled manually as invoice / mail check.
-    return this.finalizePaidOrder(orderId, {
-      provider: 'invoice',
-      method: 'Invoice / mail check',
-      reference: `MANUAL-${order.orderNumber}`,
-    });
+    // Offline-only product: each installment is settled manually as invoice / mail check.
+    return this.finalizePaidOrder(
+      orderId,
+      {
+        provider: 'invoice',
+        method: 'Invoice / mail check',
+        reference: `MANUAL-${order.orderNumber}`,
+      },
+      { sendInvoice },
+    );
   }
 
   async refund(orderId: string) {
     const order = await this.orderModel.findByPk(orderId, {
-      include: [{ model: PaymentAttempt, as: 'paymentAttempts' }],
+      include: this.orderIncludes(),
     });
     if (!order) throw new NotFoundException(`Order ${orderId} not found`);
-    if (order.status !== 'paid') {
-      throw new BadRequestException('Only paid orders can be refunded.');
+    const hasPayment = Number(order.amountPaid || 0) > 0;
+    if (order.status !== 'paid' && !(order.status === 'pending' && hasPayment)) {
+      throw new BadRequestException('Only orders with a recorded payment can be refunded.');
     }
 
     const reference = `REFUND-${Date.now().toString(36).toUpperCase()}`;
@@ -763,6 +1258,11 @@ export class OrdersService implements OnModuleInit {
       reference,
     } as any);
 
+    await this.installmentModel.update(
+      { status: 'refunded' },
+      { where: { orderId: order.id, status: 'paid' } },
+    );
+
     await order.update({
       status: 'refunded' as OrderStatus,
       amountPaid: 0,
@@ -772,7 +1272,7 @@ export class OrdersService implements OnModuleInit {
     const otherPaid = await this.orderModel.count({
       where: {
         customerEmail: order.customerEmail,
-        status: 'paid',
+        [Op.and]: [ENTITLED_ORDER_WHERE],
         id: { [Op.ne]: order.id },
       },
     });
@@ -791,6 +1291,11 @@ export class OrdersService implements OnModuleInit {
     search?: string;
     page?: number;
     limit?: number;
+    /** all | installment_1 | installment_2 | subsequent */
+    paymentType?: string;
+    /** YYYY-MM-DD, inclusive: filters on when the payment was recorded */
+    dateFrom?: string;
+    dateTo?: string;
   }) {
     const where: any = {};
     const statusKey = String(options?.status || 'all').toLowerCase();
@@ -814,18 +1319,46 @@ export class OrdersService implements OnModuleInit {
       ];
     }
 
+    // Payment type: 1st / 2nd installment of a Scorecard Only order, or a Subsequent Report (update) payment.
+    const paymentType = String(options?.paymentType || 'all').toLowerCase();
+    if (paymentType === 'subsequent') {
+      orderWhere.packageType = 'subscription';
+    } else if (paymentType === 'installment_1' || paymentType === 'installment_2') {
+      const sequence = paymentType === 'installment_1' ? 1 : 2;
+      const subscriptionOrders = await this.orderModel.findAll({
+        where: { packageType: 'subscription' },
+        attributes: ['id'],
+      });
+      const subscriptionIds = subscriptionOrders.map((o) => o.id);
+      const instWhere: any = { sequence, paymentAttemptId: { [Op.ne]: null } };
+      if (subscriptionIds.length) instWhere.orderId = { [Op.notIn]: subscriptionIds };
+      const instRows = await this.installmentModel.findAll({ where: instWhere, attributes: ['paymentAttemptId'] });
+      where.id = { [Op.in]: instRows.map((r) => r.paymentAttemptId as string) };
+    }
+
+    // Recorded-date range (inclusive, by calendar day).
+    const isDay = (s?: string) => !!s && /^\d{4}-\d{2}-\d{2}$/.test(s);
+    if (isDay(options?.dateFrom) || isDay(options?.dateTo)) {
+      const range: any = {};
+      if (isDay(options?.dateFrom)) range[Op.gte] = new Date(`${options!.dateFrom}T00:00:00`);
+      if (isDay(options?.dateTo)) range[Op.lte] = new Date(`${options!.dateTo}T23:59:59.999`);
+      where.createdAt = range;
+    }
+
     const pageNum = Math.max(1, Number(options?.page) || 1);
     const limitNum = Math.max(1, Number(options?.limit) || 10);
     const offset = (pageNum - 1) * limitNum;
 
+    // Reflect.ownKeys (not Object.keys) so the Op.or search condition counts as a filter too.
+    const hasOrderFilter = Reflect.ownKeys(orderWhere).length > 0;
     const { rows, count } = await this.attemptModel.findAndCountAll({
       where,
       include: [
         {
           model: Order,
           as: 'order',
-          required: Object.keys(orderWhere).length > 0,
-          where: Object.keys(orderWhere).length > 0 ? orderWhere : undefined,
+          required: hasOrderFilter,
+          where: hasOrderFilter ? orderWhere : undefined,
         },
       ],
       order: [['createdAt', 'DESC']],
@@ -834,8 +1367,31 @@ export class OrdersService implements OnModuleInit {
       distinct: true,
     });
 
+    // Installment label per payment (e.g. "Installment 1 of 2"), so each ledger row maps to its invoice.
+    const attemptIds = rows.map((a) => a.id);
+    const instRows = attemptIds.length
+      ? await this.installmentModel.findAll({ where: { paymentAttemptId: { [Op.in]: attemptIds } } })
+      : [];
+    const orderIdsForRows = Array.from(new Set(rows.map((a) => a.orderId)));
+    const countsRows = orderIdsForRows.length
+      ? await this.installmentModel.findAll({
+          where: { orderId: { [Op.in]: orderIdsForRows } },
+          attributes: ['orderId'],
+        })
+      : [];
+    const countByOrder = new Map<string, number>();
+    for (const r of countsRows) countByOrder.set(r.orderId, (countByOrder.get(r.orderId) || 0) + 1);
+    const labelByAttempt = new Map<string, string>();
+    for (const i of instRows) {
+      const total = countByOrder.get(i.orderId) || 1;
+      if (total > 1 && i.paymentAttemptId) {
+        labelByAttempt.set(i.paymentAttemptId, this.installmentLabel(i.sequence, total));
+      }
+    }
+
     const data = rows.map((a) => {
       const order = (a as any).order as Order | undefined;
+      const installmentLabel = labelByAttempt.get(a.id) || null;
       return {
         id: a.id,
         orderId: a.orderId,
@@ -843,7 +1399,8 @@ export class OrdersService implements OnModuleInit {
         customerName: order?.customerName,
         customerEmail: order?.customerEmail,
         projectName: order?.packageName,
-        paymentType: order?.packageName,
+        installmentLabel,
+        paymentType: installmentLabel ? `${order?.packageName} - ${installmentLabel}` : order?.packageName,
         paidAmount: Number(a.amount),
         totalAmount: Number(order?.amountDue || a.amount),
         status: this.mapAttemptToLedgerStatus(a.status, order?.status),
@@ -886,7 +1443,7 @@ export class OrdersService implements OnModuleInit {
           as: 'order',
           required: Object.keys(orderWhere).length > 0,
           where: Object.keys(orderWhere).length > 0 ? orderWhere : undefined,
-          attributes: ['packageName', 'packageType'],
+          attributes: ['packageName', 'packageType', 'customerEmail'],
         },
       ],
       attributes: ['status', 'amount'],
@@ -899,12 +1456,15 @@ export class OrdersService implements OnModuleInit {
     let scorecardOnlyCount = 0;
     let subscriptionCount = 0;
     let combinedCount = 0;
+    const paidCustomers = new Set<string>();
 
     for (const a of attempts) {
       const order = (a as any).order as Order | undefined;
       if (a.status === 'succeeded') {
         paidCount += 1;
         totalCollected += Number(a.amount || 0);
+        const email = String(order?.customerEmail || '').trim().toLowerCase();
+        if (email) paidCustomers.add(email);
       } else if (a.status === 'failed') {
         failedCount += 1;
       } else if (a.status === 'refunded') {
@@ -925,6 +1485,7 @@ export class OrdersService implements OnModuleInit {
       scorecardOnlyCount,
       subscriptionCount,
       combinedCount,
+      customerCount: paidCustomers.size,
     };
   }
 
@@ -935,7 +1496,7 @@ export class OrdersService implements OnModuleInit {
     return orderStatus || attemptStatus;
   }
 
-  private formatOrder(order: Order) {
+  private formatOrder(order: Order, linkedProjects: Project[] = []) {
     const json = typeof (order as any).toJSON === 'function' ? order.toJSON() : order;
     return {
       ...json,
@@ -946,7 +1507,68 @@ export class OrdersService implements OnModuleInit {
         ...a,
         amount: Number(a.amount),
       })),
+      installments: this.formatInstallments(order, json, linkedProjects),
     };
+  }
+
+  /**
+   * Installment schedule for display: amount, due date and status per installment.
+   * Orders created before installments existed get a computed schedule while unpaid.
+   */
+  private formatInstallments(order: Order, json: any, linkedProjects: Project[]) {
+    let rows: Array<{
+      id: string | null;
+      sequence: number;
+      amount: number;
+      dueEvent: InstallmentDueEvent;
+      status: string;
+      paidAt: Date | string | null;
+      paymentAttemptId: string | null;
+    }> = (json.installments || [])
+      .map((i: any) => ({
+        id: i.id,
+        sequence: Number(i.sequence),
+        amount: Number(i.amount),
+        dueEvent: i.dueEvent,
+        status: i.status,
+        paidAt: i.paidAt || null,
+        paymentAttemptId: i.paymentAttemptId || null,
+      }))
+      .sort((a: any, b: any) => a.sequence - b.sequence);
+
+    if (rows.length === 0) {
+      if (order.status === 'paid' || order.status === 'refunded') return [];
+      rows = buildSchedule(order.packageType, Number(json.amountDue)).map((s) => ({
+        id: null,
+        sequence: s.sequence,
+        amount: s.amount,
+        dueEvent: s.dueEvent,
+        status: 'pending',
+        paidAt: null,
+        paymentAttemptId: null,
+      }));
+    }
+
+    // "On delivery" installments fall due once the report is published.
+    const published = linkedProjects.filter((p) => p.status === ProjectStatus.PUBLISHED);
+    const deliveredAt = published.length
+      ? published
+          .map((p) => p.certifiedReportUploadedAt || p.initialReportGeneratedAt || p.updatedAt)
+          .filter(Boolean)
+          .sort((a: any, b: any) => new Date(b).getTime() - new Date(a).getTime())[0] || null
+      : null;
+
+    return rows.map((r) => {
+      const isDeliveryEvent = r.dueEvent === 'on_delivery';
+      const released = !isDeliveryEvent || published.length > 0;
+      return {
+        ...r,
+        label: this.installmentLabel(r.sequence, rows.length),
+        dueLabel: isDeliveryEvent ? 'Due on report delivery' : 'Due on order',
+        dueDate: isDeliveryEvent ? deliveredAt : json.createdAt,
+        isDue: r.status === 'pending' && released,
+      };
+    });
   }
 
   /** Staff: soft-nudge payment reminder to order.customerEmail. */
@@ -964,7 +1586,7 @@ export class OrdersService implements OnModuleInit {
 
     const to = String(order.customerEmail || '').trim().toLowerCase();
     if (!to) {
-      throw new BadRequestException('Order has no customer email.');
+      throw new BadRequestException('Order has no client email.');
     }
 
     const amountDue = Number(order.amountDue || 0);
@@ -973,6 +1595,13 @@ export class OrdersService implements OnModuleInit {
     if (remaining <= 0) {
       throw new BadRequestException('Nothing remaining due on this order.');
     }
+
+    // Reminders stay manual (no automatic or overdue emails). Name the next installment when there is one.
+    const installments = await this.installmentModel.findAll({
+      where: { orderId: order.id },
+      order: [['sequence', 'ASC']],
+    });
+    const nextInstallment = installments.find((i) => i.status === 'pending') || null;
 
     const money = (n: number) => n.toLocaleString('en-US', { style: 'currency', currency: 'USD' });
 
@@ -990,6 +1619,12 @@ export class OrdersService implements OnModuleInit {
       remainingDueFormatted: money(remaining),
       orderDate,
       loginUrl,
+      nextInstallmentLabel:
+        nextInstallment && installments.length > 1
+          ? this.installmentLabel(nextInstallment.sequence, installments.length)
+          : null,
+      nextInstallmentFormatted:
+        nextInstallment && installments.length > 1 ? money(Number(nextInstallment.amount)) : null,
     };
 
     const { logoUrl, attachments } = this.resolveEmailLogo();
@@ -1021,6 +1656,8 @@ export class OrdersService implements OnModuleInit {
       orderId?: string;
       /** initial = publish PDF; detailed = admin-uploaded certified report (default) */
       reportKind?: 'initial' | 'detailed';
+      /** Released report. Its saved detailed PDF is emailed instead of the live project file. */
+      cycleId?: string;
     } = {},
   ): Promise<{ sent: boolean; skipped?: boolean; reason?: string; to?: string }> {
     const project = await this.projectModel.findByPk(projectId);
@@ -1035,46 +1672,66 @@ export class OrdersService implements OnModuleInit {
       return { sent: false, skipped: true, reason: 'no_order' };
     }
 
-    if (opts.orderId && String(opts.orderId) !== String(project.orderId)) {
-      throw new BadRequestException('Project does not belong to this order.');
+    const cycle = opts.cycleId
+      ? await this.projectCyclesService.getDetail(projectId, opts.cycleId)
+      : null;
+    if (cycle && !cycle.readOnly) {
+      throw new BadRequestException('Send the active report from the current project.');
+    }
+    const linkedOrderId = cycle?.orderId || project.orderId;
+    if (opts.orderId && String(opts.orderId) !== String(linkedOrderId)) {
+      throw new BadRequestException(
+        cycle ? 'This report does not belong to this invoice.' : 'Project does not belong to this order.',
+      );
     }
 
     const reportKind: 'initial' | 'detailed' =
       opts.reportKind === 'initial' ? 'initial' : 'detailed';
-    const downloadUrl =
-      reportKind === 'initial'
+    const downloadUrl = cycle
+      ? String(cycle.certifiedReportUrl || '').trim()
+      : reportKind === 'initial'
         ? String(project.initialReportUrl || '').trim()
         : String(project.certifiedReportUrl || '').trim();
     if (!downloadUrl) {
       throw new BadRequestException(
-        reportKind === 'initial'
+        reportKind === 'initial' && !cycle
           ? 'Initial scorecard PDF is required before sending the delivery email.'
           : 'Detailed report PDF is required before sending the delivery email.',
       );
     }
 
-    const order = await this.orderModel.findByPk(project.orderId);
+    const order = await this.orderModel.findByPk(linkedOrderId);
     if (!order) {
       this.logger.warn(`Skipping scorecard report email for project ${projectId}: order ${project.orderId} missing.`);
       return { sent: false, skipped: true, reason: 'order_missing' };
     }
 
-    const to = String(order.customerEmail || project.clientEmail || '').trim().toLowerCase();
-    if (!to) {
-      throw new BadRequestException('No customer email on order or project - cannot send report delivery email.');
+    // Final report is withheld until the last installment is recorded; it is emailed automatically then.
+    if (orderHoldsReports(order)) {
+      this.logger.log(
+        `Holding scorecard report email for project ${projectId}: order ${order.orderNumber} has an unpaid installment.`,
+      );
+      return { sent: false, skipped: true, reason: 'payment_due' };
     }
 
-    const customerName = String(order.customerName || project.clientName || 'Customer').trim() || 'Customer';
-    const reportFileName =
-      reportKind === 'initial'
+    const to = String(order.customerEmail || project.clientEmail || '').trim().toLowerCase();
+    if (!to) {
+      throw new BadRequestException('No client email on order or project - cannot send report delivery email.');
+    }
+
+    const customerName = String(order.customerName || project.clientName || 'Client').trim() || 'Client';
+    const reportFileName = cycle
+      ? String(cycle.certifiedReportFileName || '').trim() || 'Detailed-Scorecard-Report.pdf'
+      : reportKind === 'initial'
         ? String(project.initialReportFileName || '').trim() || 'Initial-Scorecard-Report.pdf'
         : String(project.certifiedReportFileName || '').trim() || 'Detailed-Scorecard-Report.pdf';
     const isResend = Boolean(opts.isResend);
+    const projectName = cycle ? `${project.name} · ${cycle.label}` : project.name;
 
     const templateData = {
       customerName,
       orderNumber: order.orderNumber,
-      projectName: project.name,
+      projectName,
       reportFileName,
       downloadUrl,
       isResend,
@@ -1085,11 +1742,11 @@ export class OrdersService implements OnModuleInit {
     const subject =
       reportKind === 'initial'
         ? isResend
-          ? `Updated initial scorecard - ${project.name} (${order.orderNumber})`
-          : `Your initial scorecard is ready - ${project.name} (${order.orderNumber})`
+          ? `Updated initial scorecard - ${projectName} (${order.orderNumber})`
+          : `Your initial scorecard is ready - ${projectName} (${order.orderNumber})`
         : isResend
-          ? `Updated detailed scorecard report - ${project.name} (${order.orderNumber})`
-          : `Your detailed scorecard report is ready - ${project.name} (${order.orderNumber})`;
+          ? `Updated detailed scorecard report - ${projectName} (${order.orderNumber})`
+          : `Your detailed scorecard report is ready - ${projectName} (${order.orderNumber})`;
 
     await this.emailService.sendEmail({
       to,
@@ -1102,22 +1759,31 @@ export class OrdersService implements OnModuleInit {
     return { sent: true, to };
   }
 
-  async sendProjectReportForOrder(orderId: string, projectId: string) {
+  async sendProjectReportForOrder(orderId: string, projectId: string, cycleId?: string) {
     const project = await this.projectModel.findByPk(projectId);
     if (!project || project.deleted) {
       throw new NotFoundException(`Project ${projectId} not found`);
     }
-    const reportKind: 'initial' | 'detailed' = String(project.certifiedReportUrl || '').trim()
-      ? 'detailed'
-      : 'initial';
+    if (cycleId) {
+      const cycle = await this.projectCyclesService.getDetail(projectId, cycleId);
+      if (!String(cycle.certifiedReportUrl || '').trim()) {
+        throw new BadRequestException('Upload the final report before emailing the client.');
+      }
+    } else if (!String(project.certifiedReportUrl || '').trim()) {
+      // Only the final (detailed) report is sent to customers.
+      throw new BadRequestException('Upload the final report before emailing the client.');
+    }
     const result = await this.sendCertifiedReportEmail(projectId, {
       isResend: true,
       orderId,
-      reportKind,
+      reportKind: 'detailed',
+      cycleId: cycleId || undefined,
     });
     if (result.skipped) {
       throw new BadRequestException(
-        'This project is not linked to a customer order, so the report email was not sent.',
+        result.reason === 'payment_due'
+          ? 'The second installment has not been recorded yet. The report is sent automatically once it is.'
+          : 'This project is not linked to a client order, so the report email was not sent.',
       );
     }
     return {
@@ -1126,54 +1792,131 @@ export class OrdersService implements OnModuleInit {
     };
   }
 
-  private async sendInvoiceEmail(order: Order) {
-    const amountDueFormatted = Number(order.amountDue).toLocaleString('en-US', {
-      style: 'currency',
-      currency: 'USD',
-    });
-    const invoiceDate = new Date().toLocaleDateString('en-US', {
+  private formatShortDate(d?: Date | string | null): string {
+    return new Date(d || Date.now()).toLocaleDateString('en-US', {
       month: 'short',
       day: 'numeric',
       year: 'numeric',
     });
-    const frontendBase = getFrontendBaseUrl(this.configService);
-    const loginUrl = `${frontendBase}/login`;
+  }
 
-    const templateData = {
-      customerName: order.customerName,
-      orderNumber: order.orderNumber,
-      packageName: order.packageName,
-      amountDueFormatted,
-      invoiceDate,
-      loginUrl,
-    };
+  /** Paid invoice PDF: VAT breakdown, payment details, company block. */
+  private async renderPaidInvoicePdf(order: Order, attempt: PaymentAttempt) {
+    const installments = await this.installmentModel.findAll({
+      where: { orderId: order.id },
+      order: [['sequence', 'ASC']],
+    });
+    const installment = installments.find((i) => i.paymentAttemptId === attempt.id) || null;
 
-    const pdf = await buildInvoicePdf({
+    // One invoice per installment. Single-payment orders keep the plain invoice.
+    if (installment && installments.length > 1) {
+      const orderTotal = installments.reduce((s, i) => s + Number(i.amount), 0);
+      const paidToDate = installments
+        .filter((i) => i.sequence <= installment.sequence)
+        .reduce((s, i) => s + Number(i.amount), 0);
+      return buildInvoicePdf({
+        orderNumber: order.orderNumber,
+        invoiceNumber: `${order.orderNumber}-${installment.sequence}`,
+        issueDate: this.formatShortDate(attempt.createdAt || installment.paidAt),
+        paidOn: this.formatShortDate(attempt.createdAt || installment.paidAt),
+        paymentMethod: attempt.method || null,
+        paymentReference: attempt.reference || null,
+        customerName: order.customerName,
+        customerEmail: order.customerEmail,
+        organization: order.organization,
+        packageName: order.packageName,
+        totalAmount: Number(installment.amount),
+        vatRatePercent: getInvoiceVatRatePercent(this.configService),
+        company: getInvoiceCompany(this.configService),
+        installment: {
+          label: this.installmentLabel(installment.sequence, installments.length),
+          orderTotal,
+          paidToDate,
+          remaining: Math.max(0, orderTotal - paidToDate),
+        },
+      });
+    }
+
+    return buildInvoicePdf({
       orderNumber: order.orderNumber,
-      invoiceDate,
+      issueDate: this.formatShortDate(order.createdAt),
+      paidOn: this.formatShortDate(attempt.createdAt || order.paidAt),
+      paymentMethod: attempt.method || null,
+      paymentReference: attempt.reference || null,
       customerName: order.customerName,
       customerEmail: order.customerEmail,
       organization: order.organization,
       packageName: order.packageName,
-      amountDue: Number(order.amountDue),
+      totalAmount: Number(attempt.amount ?? order.amountDue),
+      vatRatePercent: getInvoiceVatRatePercent(this.configService),
+      company: getInvoiceCompany(this.configService),
     });
+  }
 
-    const { logoUrl, attachments } = this.resolveEmailLogo();
+  private sanitizeFilenameSegment(value?: string | null): string {
+    return String(value || '')
+      .normalize('NFKD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-zA-Z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 60);
+  }
 
-    await this.emailService.sendEmail({
-      to: order.customerEmail,
-      subject: `Invoice - ${order.packageName} (${order.orderNumber})`,
-      html: buildInvoiceIssuedTemplate(templateData, logoUrl),
-      text: buildInvoiceIssuedText(templateData),
-      attachments: [
-        ...attachments,
-        {
-          filename: `Invoice-${order.orderNumber}.pdf`,
-          content: pdf,
-          contentType: 'application/pdf',
-        },
-      ],
+  private async resolveOrderProjectName(order: Order): Promise<string | null> {
+    if (order.parentProjectId) {
+      const parent = await this.projectModel.findByPk(order.parentProjectId, {
+        attributes: ['id', 'name'],
+      });
+      if (parent?.name) return parent.name;
+    }
+    const linked = await this.projectModel.findOne({
+      where: { orderId: order.id, deleted: { [Op.ne]: true } },
+      attributes: ['id', 'name'],
+      order: [['createdAt', 'ASC']],
     });
+    return linked?.name || order.organization || order.packageName || null;
+  }
+
+  /** Invoice-Projectname-Update-<N|Initial>-<orderNumber>[-<installment>].pdf */
+  private async invoiceFileName(order: Order, attempt: PaymentAttempt): Promise<string> {
+    const [installments, rawProjectName] = await Promise.all([
+      this.installmentModel.findAll({ where: { orderId: order.id } }),
+      this.resolveOrderProjectName(order),
+    ]);
+    const installment = installments.find((i) => i.paymentAttemptId === attempt.id);
+    const projectPart = this.sanitizeFilenameSegment(rawProjectName);
+    const updatePart = order.updateNumber ? `Update-${order.updateNumber}` : 'Initial';
+    const orderPart = this.sanitizeFilenameSegment(order.orderNumber) || order.id;
+    const installmentSuffix =
+      installment && installments.length > 1 ? `-${installment.sequence}` : '';
+    const segments = ['Invoice', projectPart, updatePart, orderPart].filter(Boolean);
+    return `${segments.join('-')}${installmentSuffix}.pdf`;
+  }
+
+  private latestSucceededAttempt(order: Order): PaymentAttempt | null {
+    const succeeded = (order.paymentAttempts || []).filter((a) => a.status === 'succeeded');
+    succeeded.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    return succeeded[0] || null;
+  }
+
+  /** Owner or staff: paid invoice PDF, generated on request. Nothing is stored. */
+  async getPaidInvoicePdf(orderId: string, user: AuthUser, attemptId?: string) {
+    const order = await this.orderModel.findByPk(orderId, {
+      include: this.orderIncludes(),
+    });
+    if (!order) throw new NotFoundException(`Order ${orderId} not found`);
+    this.assertOwner(order, user);
+
+    // Invoices exist per recorded payment; the latest one is served unless a specific payment is asked for.
+    const attempt = attemptId
+      ? (order.paymentAttempts || []).find((a) => a.id === attemptId && a.status === 'succeeded') || null
+      : this.latestSucceededAttempt(order);
+    if (!attempt) {
+      throw new BadRequestException('The invoice is available once payment is recorded.');
+    }
+
+    const buffer = await this.renderPaidInvoicePdf(order, attempt);
+    return { buffer, filename: await this.invoiceFileName(order, attempt) };
   }
 
   private resolveEmailLogo(): { logoUrl: string; attachments: Array<{ filename: string; path: string; cid: string }>; } {
@@ -1194,40 +1937,47 @@ export class OrdersService implements OnModuleInit {
     return { logoUrl, attachments };
   }
 
-  private async sendPaymentReceivedEmail(order: Order, attempt: PaymentAttempt) {
-    const amountFormatted = Number(order.amountDue).toLocaleString('en-US', {
-      style: 'currency',
-      currency: 'USD',
-    });
-
+  /** Sent when an admin marks the order paid: "order confirmed" plus the paid invoice PDF. */
+  private async sendOrderConfirmedEmail(
+    order: Order,
+    attempt: PaymentAttempt,
+    installment: OrderInstallment,
+    ctx: { installmentCount: number; isFinal: boolean; isFirstPayment: boolean; remainingAmount: number },
+  ) {
+    const money = (n: number) => n.toLocaleString('en-US', { style: 'currency', currency: 'USD' });
     const frontendBase = getFrontendBaseUrl(this.configService);
-    const loginUrl = `${frontendBase}/login`;
-
-    const paidAt = order.paidAt
-      ? new Date(order.paidAt).toLocaleString('en-US', {
-          dateStyle: 'medium',
-          timeStyle: 'short',
-        })
-      : null;
+    const split = ctx.installmentCount > 1;
+    const finalOfMany = split && ctx.isFinal && !ctx.isFirstPayment;
 
     const templateData = {
       customerName: order.customerName,
       orderNumber: order.orderNumber,
       packageName: order.packageName,
-      amountFormatted,
-      reference: attempt.reference,
-      paidAt,
-      loginUrl,
+      amountFormatted: money(Number(installment.amount)),
+      loginUrl: `${frontendBase}/login`,
+      installmentLabel: split ? this.installmentLabel(installment.sequence, ctx.installmentCount) : null,
+      remainingFormatted: split && ctx.remainingAmount > 0 ? money(ctx.remainingAmount) : null,
+      isFinalInstallment: finalOfMany,
     };
 
     const { logoUrl, attachments } = this.resolveEmailLogo();
+    const invoicePdf = await this.renderPaidInvoicePdf(order, attempt);
 
     await this.emailService.sendEmail({
       to: order.customerEmail,
-      subject: `Payment received - ${order.packageName} (${order.orderNumber})`,
-      html: buildPaymentReceivedTemplate(templateData, logoUrl),
-      text: buildPaymentReceivedText(templateData),
-      attachments,
+      subject: finalOfMany
+        ? `Final payment received - ${order.packageName} (${order.orderNumber})`
+        : `Your order is confirmed - ${order.packageName} (${order.orderNumber})`,
+      html: buildOrderConfirmedTemplate(templateData, logoUrl),
+      text: buildOrderConfirmedText(templateData),
+      attachments: [
+        ...attachments,
+        {
+          filename: await this.invoiceFileName(order, attempt),
+          content: invoicePdf,
+          contentType: 'application/pdf',
+        },
+      ],
     });
   }
 }

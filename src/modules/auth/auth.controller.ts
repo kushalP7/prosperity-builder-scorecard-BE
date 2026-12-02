@@ -18,7 +18,7 @@ export class AuthController {
   @Public()
   @Post('register')
   @HttpCode(HttpStatus.CREATED)
-  @ApiOperation({ summary: 'Register as customer (subscriptionStatus=none until payment)' })
+  @ApiOperation({ summary: 'Register as client (subscriptionStatus=none until payment)' })
   async register(@Body() dto: RegisterDto) {
     return this.authService.register(dto);
   }

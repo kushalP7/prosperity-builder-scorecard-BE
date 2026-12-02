@@ -28,7 +28,7 @@ export class SettingsService {
             companyPhone: '555-0100',
             planPrices: {
               reportPrice: 15000,
-              subscriptionPrice: 36000,
+              subscriptionPrice: 12000,
               combinedPrice: 48000,
             },
           },
@@ -58,7 +58,7 @@ export class SettingsService {
       await settings.update({
         planPrices: {
           reportPrice: 15000,
-          subscriptionPrice: 36000,
+          subscriptionPrice: 12000,
           combinedPrice: 48000,
         },
       });

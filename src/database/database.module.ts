@@ -9,10 +9,12 @@ import { TemplateCategory } from '../modules/templates/entities/template-categor
 import { TemplateGroup } from '../modules/templates/entities/template-group.entity';
 import { TemplateColumn } from '../modules/templates/entities/template-column.entity';
 import { Project } from '../modules/projects/entities/project.entity';
+import { ProjectCycle } from '../modules/projects/entities/project-cycle.entity';
 import { ProjectDataRecord } from '../modules/projects/entities/project-data-record.entity';
 import { PaymentMilestone } from '../modules/payments/entities/payment-milestone.entity';
 import { Order } from '../modules/orders/entities/order.entity';
 import { PaymentAttempt } from '../modules/orders/entities/payment-attempt.entity';
+import { OrderInstallment } from '../modules/orders/entities/order-installment.entity';
 import { QuestionnaireSubmission } from '../modules/intake/entities/questionnaire-submission.entity';
 import { ExternalDataStaging } from '../modules/ingestion/entities/external-data-staging.entity';
 import { ScorecardRollup } from '../modules/engine/entities/scorecard-rollup.entity';
@@ -60,10 +62,12 @@ function poolNumber(raw: string | undefined, fallback: number): number {
           TemplateGroup,
           TemplateColumn,
           Project,
+          ProjectCycle,
           ProjectDataRecord,
           PaymentMilestone,
           Order,
           PaymentAttempt,
+          OrderInstallment,
           QuestionnaireSubmission,
           ExternalDataStaging,
           ScorecardRollup,

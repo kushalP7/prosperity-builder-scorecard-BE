@@ -1,4 +1,4 @@
-import { Controller, Get, Post, Param, Body } from '@nestjs/common';
+import { Controller, Get, Post, Param, Body, Query } from '@nestjs/common';
 import { QuestionnaireService } from './questionnaire.service';
 
 @Controller(['api/v1/intake', 'intake'])
@@ -11,8 +11,11 @@ export class QuestionnaireController {
   }
 
   @Get('project/:projectId')
-  async getSubmission(@Param('projectId') projectId: string) {
-    return this.questionnaireService.getSubmission(projectId);
+  async getSubmission(
+    @Param('projectId') projectId: string,
+    @Query('cycleId') cycleId?: string,
+  ) {
+    return this.questionnaireService.getSubmission(projectId, cycleId);
   }
 
   @Post('project/:projectId/draft')

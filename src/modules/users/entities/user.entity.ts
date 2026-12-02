@@ -89,4 +89,11 @@ export class User extends Model {
 
   @Column({ type: DataType.DATE, allowNull: true })
   lastActive: Date;
+
+  /** Soft delete — row kept for DB recovery; hidden from app lists and blocked from login. */
+  @Column({ type: DataType.BOOLEAN, allowNull: false, defaultValue: false })
+  deleted: boolean;
+
+  @Column({ type: DataType.DATE, allowNull: true, defaultValue: null })
+  deletedAt: Date | null;
 }

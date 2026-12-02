@@ -2,6 +2,7 @@ import { Injectable, NotFoundException, Inject, forwardRef, Optional } from '@ne
 import { InjectModel } from '@nestjs/sequelize';
 import { QuestionnaireSubmission, QuestionnaireStatus } from './entities/questionnaire-submission.entity';
 import { Project, ProjectStatus } from '../projects/entities/project.entity';
+import { ProjectCycle } from '../projects/entities/project-cycle.entity';
 import { PaymentsService } from '../payments/payments.service';
 import { MilestoneType } from '../payments/entities/payment-milestone.entity';
 import { OrdersService } from '../orders/orders.service';
@@ -32,6 +33,8 @@ export class QuestionnaireService {
     @Optional()
     @Inject(forwardRef(() => OrdersService))
     private ordersService?: OrdersService,
+    @Optional()
+    @InjectModel(ProjectCycle) private cycleModel?: typeof ProjectCycle,
   ) { }
 
   getQuestionnaireDefinition(): CategoryQuestionGroup[] {
@@ -265,13 +268,35 @@ export class QuestionnaireService {
     ];
   }
 
-  async getSubmission(projectId: string): Promise<any> {
+  async getSubmission(projectId: string, cycleId?: string): Promise<any> {
     const project = await this.projectModel.findByPk(projectId);
     if (!project) throw new NotFoundException(`Project ${projectId} not found`);
 
-    let submission = await this.submissionModel.findOne({ where: { projectId } });
     const definition = this.getQuestionnaireDefinition();
     const totalQuestions = definition.reduce((sum, cat) => sum + cat.questions.length, 0);
+    if (cycleId && this.cycleModel) {
+      const cycle = await this.cycleModel.findOne({ where: { id: cycleId, projectId } });
+      if (cycle?.frozen) {
+        const answersPayload = cycle.answersPayload || {};
+        const answeredCount = Object.keys(answersPayload).filter((k) => {
+          const v = answersPayload[k]?.value !== undefined ? answersPayload[k].value : answersPayload[k];
+          return v !== null && v !== undefined && v !== '';
+        }).length;
+        return {
+          projectId,
+          readOnly: true,
+          status: cycle.questionnaireStatus || QuestionnaireStatus.SUBMITTED,
+          completedPointsCount: answeredCount,
+          totalPointsCount: totalQuestions,
+          percentageCompleted: totalQuestions > 0 ? Math.round((answeredCount / totalQuestions) * 100) : 0,
+          answersPayload,
+          submittedAt: null,
+          categories: definition,
+        };
+      }
+    }
+
+    let submission = await this.submissionModel.findOne({ where: { projectId } });
 
     if (!submission) {
       submission = await this.submissionModel.create({
@@ -285,6 +310,7 @@ export class QuestionnaireService {
 
     return {
       projectId,
+      readOnly: false,
       submissionId: submission.id,
       status: submission.status,
       completedPointsCount: submission.completedPointsCount,

@@ -39,7 +39,9 @@ export class UsersService {
       limit = options.limit;
     }
 
-    const where: any = {};
+    const where: any = {
+      deleted: { [Op.ne]: true },
+    };
     if (search?.trim()) {
       where[Op.or] = [
         { name: { [Op.iLike]: `%${search.trim()}%` } },
@@ -80,7 +82,8 @@ export class UsersService {
   }
 
   async findById(id: string) {
-    const user = await this.userModel.findByPk(id, {
+    const user = await this.userModel.findOne({
+      where: { id, deleted: { [Op.ne]: true } },
       attributes: { exclude: ['password', 'refreshTokenHash'] },
     });
     if (!user) {
@@ -91,7 +94,10 @@ export class UsersService {
 
   async findByEmailWithPassword(email: string): Promise<User | null> {
     return this.userModel.findOne({
-      where: { email: email.trim().toLowerCase() },
+      where: {
+        email: email.trim().toLowerCase(),
+        deleted: { [Op.ne]: true },
+      },
     });
   }
 
@@ -100,7 +106,11 @@ export class UsersService {
       where: { email: dto.email.trim().toLowerCase() },
     });
     if (existing) {
-      throw new ConflictException(`User with email '${dto.email}' already exists.`);
+      throw new ConflictException(
+        existing.deleted
+          ? `Email '${dto.email}' belongs to a deleted account and cannot be reused until that account is restored.`
+          : `User with email '${dto.email}' already exists.`,
+      );
     }
 
     const hashedPassword = await this.passwordService.hash(dto.password);
@@ -138,7 +148,9 @@ export class UsersService {
   }
 
   async update(id: string, dto: UpdateUserDto) {
-    const user = await this.userModel.findByPk(id);
+    const user = await this.userModel.findOne({
+      where: { id, deleted: { [Op.ne]: true } },
+    });
     if (!user) {
       throw new NotFoundException(`User with ID ${id} not found`);
     }
@@ -148,7 +160,11 @@ export class UsersService {
         where: { email: dto.email.trim().toLowerCase() },
       });
       if (existing) {
-        throw new ConflictException(`Email '${dto.email}' is already in use.`);
+        throw new ConflictException(
+          existing.deleted
+            ? `Email '${dto.email}' belongs to a deleted account and cannot be reused until that account is restored.`
+            : `Email '${dto.email}' is already in use.`,
+        );
       }
       user.email = dto.email.trim().toLowerCase();
     }
@@ -226,7 +242,7 @@ export class UsersService {
     if (!user) {
       user = await this.userModel.findOne({ where: { email: normalized } });
     }
-    if (!user || !CUSTOMER_ROLE_ALIASES.has(String(user.role))) {
+    if (!user || user.deleted || !CUSTOMER_ROLE_ALIASES.has(String(user.role))) {
       return null;
     }
 
@@ -275,7 +291,7 @@ export class UsersService {
     hasOtherActivePaidOrders: boolean,
   ): Promise<User | null> {
     const user = await this.userModel.findOne({
-      where: { email: email.trim().toLowerCase() },
+      where: { email: email.trim().toLowerCase(), deleted: { [Op.ne]: true } },
     });
     if (!user || !CUSTOMER_ROLE_ALIASES.has(String(user.role))) {
       return null;
@@ -297,12 +313,24 @@ export class UsersService {
   }
 
   async delete(id: string) {
-    const user = await this.userModel.findByPk(id);
+    const user = await this.userModel.findOne({
+      where: { id, deleted: { [Op.ne]: true } },
+    });
     if (!user) {
       throw new NotFoundException(`User with ID ${id} not found`);
     }
-    await user.destroy();
-    return { success: true, message: `User '${user.name}' deleted successfully.` };
+
+    await user.update({
+      deleted: true,
+      deletedAt: new Date(),
+      refreshTokenHash: null,
+      inviteTokenHash: null,
+      inviteTokenExpiresAt: null,
+    });
+    return {
+      success: true,
+      message: `User '${user.name}' deleted successfully.`,
+    };
   }
 
   async updateRefreshTokenHash(userId: string, hash: string | null) {

@@ -62,14 +62,14 @@ export class CreateProjectDto {
   @IsBoolean()
   locationConfirmed?: boolean;
 
-  @ApiProperty({ required: false, description: 'Owning customer user id' })
+  @ApiProperty({ required: false, description: 'Owning client user id' })
   @IsOptional()
   @IsString()
   customerUserId?: string;
 
   @ApiProperty({
     required: false,
-    description: 'Paid order that unlocks this project slot (required for customer-created projects)',
+    description: 'Paid order that unlocks this project slot (required for client-created projects)',
   })
   @IsOptional()
   @IsString()

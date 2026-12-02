@@ -132,7 +132,7 @@ export class IngestionService {
       this.logger.warn(`Project ${projectId} location is not confirmed. Skipping live ingestion.`);
       return {
         success: false,
-        message: 'Confirm the project location (state + county or state + city) before syncing. Ask the customer to set location on first open, or edit it on the project.',
+        message: 'Confirm the project location (state + county or state + city) before syncing. Ask the client to set location on first open, or edit it on the project.',
         stagedCount: 0,
         populatedMatrixCount: 0,
         calculatedRows: 0,

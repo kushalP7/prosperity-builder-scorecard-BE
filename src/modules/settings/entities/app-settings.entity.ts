@@ -23,7 +23,7 @@ export class AppSettings extends Model {
     allowNull: true,
     defaultValue: {
       reportPrice: 15000,
-      subscriptionPrice: 36000,
+      subscriptionPrice: 12000,
       combinedPrice: 48000,
     },
   })

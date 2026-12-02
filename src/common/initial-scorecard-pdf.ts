@@ -556,7 +556,6 @@ export function buildTopLowPerformingPdf(data: InitialScorecardPdfData): Promise
       const minR = maxR * 0.42;
       const scores = items.map((it) => Math.max(0, Number(it.scoreTenScale) || 0));
       const peak = Math.max(...scores, 0.1);
-      doc.circle(cx, cy, maxR).lineWidth(1).strokeColor('#E2E8F0').stroke();
       const wedges = items.map((item, i) => {
         const a0 = start + i * sweep + gap / 2;
         const a1 = start + (i + 1) * sweep - gap / 2;
@@ -575,7 +574,6 @@ export function buildTopLowPerformingPdf(data: InitialScorecardPdfData): Promise
       });
       const holeR = maxR * 0.2;
       doc.circle(cx, cy, holeR).fill('#FFFFFF');
-      doc.circle(cx, cy, holeR).lineWidth(1).strokeColor('#F1F5F9').stroke();
       const labelFloor = maxR * 0.55;
       wedges.forEach(({ item, i, a0, a1, r }) => {
         const midA = (a0 + a1) / 2;
@@ -644,68 +642,71 @@ export function buildTopLowPerformingPdf(data: InitialScorecardPdfData): Promise
       );
     y += 24;
 
-    const colGap = 16;
-    const halfW = (contentWidth - colGap) / 2;
-    const chartR = 82;
-    const cardH = 430;
+    // Two full-width cards stacked on one page: chart on the left, ranked list on the right.
+    const cardGap = 16;
+    const cardH = 270;
+    const chartR = 90;
+    const cardPad = 20;
 
     const drawPolarCard = (
       title: string,
       subtitle: string,
       items: typeof cats,
       colors: string[],
-      x: number,
       cardY: number,
     ) => {
-      doc.roundedRect(x, cardY, halfW, cardH, 12).fillAndStroke('#F8FAFC', RULE);
+      doc.roundedRect(left, cardY, contentWidth, cardH, 12).fillAndStroke('#F8FAFC', RULE);
       doc
         .fillColor(INK)
         .font('Helvetica-Bold')
         .fontSize(12)
-        .text(title, x + 16, cardY + 14, { width: halfW - 32, lineBreak: false });
+        .text(title, left + cardPad, cardY + 14, { width: contentWidth - cardPad * 2, lineBreak: false });
       doc
         .fillColor(MUTED)
         .font('Helvetica')
         .fontSize(8)
-        .text(subtitle, x + 16, cardY + 30, { width: halfW - 32, lineBreak: false });
-      const cx = x + halfW / 2;
-      const cy = cardY + 44 + chartR;
+        .text(subtitle, left + cardPad, cardY + 30, { width: contentWidth - cardPad * 2, lineBreak: false });
+
+      // Chart area sits below the title, vertically centered in the remaining card height.
+      const bodyTop = cardY + 48;
+      const bodyH = cardH - 48 - 14;
+      const cy = bodyTop + bodyH / 2;
+      const cx = left + cardPad + chartR;
       drawPolarChart(items, colors, cx, cy, chartR);
-      let ly = cy + chartR + 16;
+
+      // Ranked list to the right of the chart: "01  Module name ........ 9.7"
+      const listX = cx + chartR + 36;
+      const listW = left + contentWidth - cardPad - listX;
+      const rowH = 28;
+      let ly = cy - (items.length * rowH) / 2 + (rowH - 12) / 2;
       items.forEach((item, i) => {
-        doc.roundedRect(x + 16, ly + 2, 8, 8, 2).fill(colors[i % colors.length]);
+        const color = colors[i % colors.length];
+        doc.roundedRect(listX, ly + 1, 10, 10, 2).fill(color);
         doc
           .fillColor(INK)
           .font('Helvetica')
-          .fontSize(7.5)
+          .fontSize(10.5)
           .text(
-            `${String(i + 1).padStart(2, '0')}  ${shortLabel(item.categoryLabel, 22)}`,
-            x + 28,
+            `${String(i + 1).padStart(2, '0')}  ${item.categoryLabel}`,
+            listX + 18,
             ly,
-            { width: halfW - 70, ellipsis: true, lineBreak: false, height: 10 },
+            { width: listW - 18 - 44, ellipsis: true, lineBreak: false, height: 13 },
           );
         doc
-          .fillColor(colors[i % colors.length])
+          .fillColor(color)
           .font('Helvetica-Bold')
-          .fontSize(8)
-          .text(item.scoreTenScale.toFixed(1), x + halfW - 40, ly, {
-            width: 24,
+          .fontSize(11)
+          .text(item.scoreTenScale.toFixed(1), listX + listW - 40, ly, {
+            width: 40,
             align: 'right',
             lineBreak: false,
           });
-        ly += 13;
+        ly += rowH;
       });
     };
 
-    drawPolarCard('Top Performing Modules', 'Highest scoring sections', top5, TOP_COLORS, left, y);
-    drawPolarCard(
-      'Lowest Performing Modules',
-      'Lowest scoring sections',
-      low5,
-      LOW_COLORS,
-      left + halfW + colGap,
-      y,
-    );
+    drawPolarCard('Top Performing Modules', 'Highest scoring sections', top5, TOP_COLORS, y);
+    drawPolarCard('Lowest Performing Modules', 'Lowest scoring sections', low5, LOW_COLORS, y + cardH + cardGap);
     drawFooter();
     doc.end();
   });

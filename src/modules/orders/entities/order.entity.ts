@@ -1,7 +1,13 @@
 import { Table, Column, Model, DataType, HasMany } from 'sequelize-typescript';
 import { PaymentAttempt } from './payment-attempt.entity';
+import { OrderInstallment } from './order-installment.entity';
 
+/** 'combined' is retired for new orders (kept so legacy rows still type-check). */
 export type PackageType = 'scorecard_only' | 'subscription' | 'combined';
+/**
+ * pending (requested, or some installments still unpaid) -> paid (all installments recorded).
+ * There is intentionally no "partially paid" status; progress lives on the installments.
+ */
 export type OrderStatus = 'pending' | 'paid' | 'failed' | 'refunded';
 
 @Table({ tableName: 'Orders', timestamps: true })
@@ -64,6 +70,20 @@ export class Order extends Model {
   @Column({ type: DataType.INTEGER, allowNull: false, defaultValue: 0 })
   reminderSentCount: number;
 
+  /**
+   * Subscription "update" orders only: the initial-report project this update is for.
+   * Null for initial (scorecard_only) orders.
+   */
+  @Column({ type: DataType.UUID, allowNull: true })
+  parentProjectId: string | null;
+
+  /** 1..3 — which update this is for the parent project (update orders only). */
+  @Column({ type: DataType.INTEGER, allowNull: true })
+  updateNumber: number | null;
+
   @HasMany(() => PaymentAttempt)
   paymentAttempts: PaymentAttempt[];
+
+  @HasMany(() => OrderInstallment)
+  installments: OrderInstallment[];
 }

@@ -10,16 +10,31 @@ import { ScorecardRollup } from '../engine/entities/scorecard-rollup.entity';
 import { AuthModule } from '../auth/auth.module';
 import { Order } from '../orders/entities/order.entity';
 import { OrdersModule } from '../orders/orders.module';
+import { UploadsModule } from '../uploads/uploads.module';
+import { QuestionnaireSubmission } from '../intake/entities/questionnaire-submission.entity';
+import { ProjectCycle } from './entities/project-cycle.entity';
+import { ExternalDataStaging } from '../ingestion/entities/external-data-staging.entity';
+import { ProjectCyclesService } from './project-cycles.service';
 
 @Module({
   imports: [
-    SequelizeModule.forFeature([Project, ProjectDataRecord, TemplateSection, ScorecardRollup, Order]),
+    SequelizeModule.forFeature([
+      Project,
+      ProjectCycle,
+      ProjectDataRecord,
+      TemplateSection,
+      ScorecardRollup,
+      Order,
+      QuestionnaireSubmission,
+      ExternalDataStaging,
+    ]),
     forwardRef(() => EngineModule),
     forwardRef(() => OrdersModule),
+    UploadsModule,
     AuthModule,
   ],
   controllers: [ProjectsController],
-  providers: [ProjectsService],
-  exports: [ProjectsService, SequelizeModule],
+  providers: [ProjectsService, ProjectCyclesService],
+  exports: [ProjectsService, ProjectCyclesService, SequelizeModule],
 })
 export class ProjectsModule { }

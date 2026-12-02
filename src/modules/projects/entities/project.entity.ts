@@ -1,4 +1,4 @@
-import { Table, Column, Model, DataType, HasMany, HasOne } from 'sequelize-typescript';
+import { Table, Column, Model, DataType, HasMany, HasOne, AfterUpdate } from 'sequelize-typescript';
 import { ProjectDataRecord } from './project-data-record.entity';
 import { PaymentMilestone } from '../../payments/entities/payment-milestone.entity';
 import { QuestionnaireSubmission } from '../../intake/entities/questionnaire-submission.entity';
@@ -136,4 +136,42 @@ export class Project extends Model {
 
   @HasOne(() => ScorecardRollup, { onDelete: 'CASCADE' })
   rollup: ScorecardRollup;
+
+  /** Keep the active (unfrozen) cycle status and PDFs equal to the project row. */
+  @AfterUpdate
+  static async mirrorActiveCycle(instance: Project, options: { transaction?: any }) {
+    try {
+      await instance.sequelize.query(
+        `UPDATE "ProjectCycles"
+         SET status = :status,
+             "initialReportUrl" = :initialReportUrl,
+             "initialReportPublicId" = :initialReportPublicId,
+             "initialReportFileName" = :initialReportFileName,
+             "initialReportGeneratedAt" = :initialReportGeneratedAt,
+             "certifiedReportUrl" = :certifiedReportUrl,
+             "certifiedReportPublicId" = :certifiedReportPublicId,
+             "certifiedReportFileName" = :certifiedReportFileName,
+             "certifiedReportUploadedAt" = :certifiedReportUploadedAt,
+             "updatedAt" = NOW()
+         WHERE "projectId" = :projectId AND frozen = false`,
+        {
+          transaction: options?.transaction,
+          replacements: {
+            projectId: instance.id,
+            status: instance.status,
+            initialReportUrl: instance.initialReportUrl,
+            initialReportPublicId: instance.initialReportPublicId,
+            initialReportFileName: instance.initialReportFileName,
+            initialReportGeneratedAt: instance.initialReportGeneratedAt,
+            certifiedReportUrl: instance.certifiedReportUrl,
+            certifiedReportPublicId: instance.certifiedReportPublicId,
+            certifiedReportFileName: instance.certifiedReportFileName,
+            certifiedReportUploadedAt: instance.certifiedReportUploadedAt,
+          },
+        },
+      );
+    } catch {
+      /* ProjectCycles may not exist yet during a migration. */
+    }
+  }
 }

@@ -154,6 +154,7 @@ export class ScorecardCalcService {
 
           // Check if this row is a presence / binary amenity metric
           const isPresenceMetric =
+            isBooleanNode ||
             label.includes('airport') ||
             label.includes('train') ||
             label.includes('transit') ||
@@ -173,17 +174,19 @@ export class ScorecardCalcService {
 
           const ynVal = matchedYn !== null
             ? matchedYn
-            : (isPresenceMetric ? (valForCalc > 0 || isBoolTrue || (isNumeric && numVal > 0) ? 1 : 0) : null);
+            : (isBooleanNode && matchedValue !== null
+                ? (matchedValue > 0 ? 1 : 0)
+                : (isPresenceMetric ? (valForCalc > 0 || isBoolTrue || (isNumeric && numVal > 0) ? 1 : 0) : null));
 
           return {
             yn: ynVal,
             weight: rowWeight,
-            value: finalVal,
+            value: isBooleanNode ? null : finalVal,
             clientTotal,
             highest: rowHighest,
             trend: 10,
             customTargets: matchedCustomTargets,
-            matchedValueTarget,
+            matchedValueTarget: isBooleanNode ? false : matchedValueTarget,
             notes: `Calculated from custom rule: ${rawDataVal ?? 'None'}`,
           };
         }
@@ -617,7 +620,10 @@ export class ScorecardCalcService {
    * Recalculates all custom columns across all sections of a project,
    * stores results in project_data_records, and updates the scorecard rollup.
    */
-  async calculateAllRowsForProject(projectId: string): Promise<{ calculatedRows: number; overallScore: number }> {
+  async calculateAllRowsForProject(
+    projectId: string,
+    opts?: { skipRollup?: boolean },
+  ): Promise<{ calculatedRows: number; overallScore: number }> {
     const project = await this.projectModel.findByPk(projectId);
     if (!project) return { calculatedRows: 0, overallScore: 0 };
 
@@ -688,34 +694,40 @@ export class ScorecardCalcService {
           const evaluated = this.evaluateRow(node, baseVal, rowRecordsLookup, columns);
           calculatedRows++;
 
-          // If evaluated.yn is null, preserve existing Y/N value if user had entered or seeded one
+          // Resolve final Y/N and Value BEFORE building rowContext so stale DB values never overwrite fresh calculations
           const existingYnRec = ynCol ? recordsMap.get(`${node.id}:${ynCol.id}`) : null;
-          const finalYn = evaluated.yn !== null
-            ? evaluated.yn
-            : (existingYnRec && existingYnRec.value !== null && existingYnRec.value !== undefined ? Number(existingYnRec.value) : null);
+          const existingYn =
+            existingYnRec && existingYnRec.value !== null && existingYnRec.value !== undefined && existingYnRec.value !== ''
+              ? Number(existingYnRec.value)
+              : null;
+          const finalYn = evaluated.yn !== null ? evaluated.yn : existingYn;
 
-          // Determine effective score for this row based on scoringType (boolean vs value)
-          const isBooleanType = node.scoringType === 'boolean' || (node.scoringType !== 'value' && finalYn !== null && (evaluated.value === null || evaluated.value === undefined));
-          const effectiveScore = isBooleanType ? (finalYn !== null ? finalYn : 0) : (evaluated.value ?? (finalYn ?? 0));
+          const existingValRec = valCol ? recordsMap.get(`${node.id}:${valCol.id}`) : null;
+          const existingVal =
+            existingValRec && existingValRec.value !== null && existingValRec.value !== undefined && existingValRec.value !== ''
+              ? Number(existingValRec.value)
+              : null;
 
-          // Build dynamic rowContext for formula evaluation
-          const rowContext: Record<string, number> = {
-            data: typeof baseVal === 'number' ? baseVal : Number(baseVal) || 0,
-            Data: typeof baseVal === 'number' ? baseVal : Number(baseVal) || 0,
-            Value: effectiveScore,
-            value: effectiveScore,
-            Weight: evaluated.weight,
-            weight: evaluated.weight,
-            Weight__1_4_: evaluated.weight,
-            Weight_1_4_: evaluated.weight,
-            Y_1__N_0_: finalYn !== null ? finalYn : 0,
-            Highest_Score: evaluated.highest,
-            Highest: evaluated.highest,
-            trend: evaluated.trend,
-            Trend: evaluated.trend,
-          };
+          const isBooleanType =
+            node.scoringType === 'boolean' ||
+            (node.scoringType !== 'value' && finalYn !== null && evaluated.value === null && existingVal === null);
 
-          // Also include existing records or default values for all other columns in this row
+          const finalVal = isBooleanType && finalYn !== null
+            ? null
+            : (evaluated.value !== null ? evaluated.value : existingVal);
+
+          const effectiveScore = isBooleanType
+            ? (finalYn !== null ? finalYn : (finalVal ?? 0))
+            : (finalVal ?? (finalYn ?? 0));
+
+          const existingWeightRec = wCol ? recordsMap.get(`${node.id}:${wCol.id}`) : null;
+          const effectiveWeight =
+            existingWeightRec && typeof existingWeightRec.value === 'number' && existingWeightRec.value > 0
+              ? existingWeightRec.value
+              : evaluated.weight;
+
+          // Load custom/other column values first, then set authoritative calculated inputs so stale Value/Y_N never win
+          const rowContext: Record<string, number> = {};
           for (const c of columns) {
             const rec = recordsMap.get(`${node.id}:${c.id}`);
             const safeName = c.name?.replace(/[^a-zA-Z0-9_]/g, '_');
@@ -730,6 +742,22 @@ export class ScorecardCalcService {
             }
           }
 
+          Object.assign(rowContext, {
+            data: typeof baseVal === 'number' ? baseVal : Number(baseVal) || 0,
+            Data: typeof baseVal === 'number' ? baseVal : Number(baseVal) || 0,
+            Value: effectiveScore,
+            value: effectiveScore,
+            Weight: effectiveWeight,
+            weight: effectiveWeight,
+            Weight__1_4_: effectiveWeight,
+            Weight_1_4_: effectiveWeight,
+            Y_1__N_0_: finalYn !== null ? finalYn : 0,
+            Highest_Score: evaluated.highest,
+            Highest: evaluated.highest,
+            trend: evaluated.trend,
+            Trend: evaluated.trend,
+          });
+
           // Dynamic evaluation: Priority 1 is row's own formula (if set), Priority 2 is clientCol's formula
           const rowFormula = (node.formula && node.formula.trim()) ? node.formula.trim() : null;
           const colFormula = (clientCol && (clientCol.type === 'formula' || clientCol.formulaExpression)) ? clientCol.formulaExpression?.trim() : null;
@@ -738,7 +766,7 @@ export class ScorecardCalcService {
           if (exprToEvaluate) {
             const dynVal = this.formulaEngine.evaluateExpression(exprToEvaluate, rowContext);
             if (dynVal !== null) {
-              evaluated.clientTotal = dynVal;
+              evaluated.clientTotal = evaluated.highest > 0 ? Math.min(evaluated.highest, Math.max(0, dynVal)) : Math.max(0, dynVal);
             }
           }
 
@@ -780,23 +808,18 @@ export class ScorecardCalcService {
               projectId,
               nodeId: node.id,
               columnId: wCol.id,
-              value: evaluated.weight,
-              scoreValue: evaluated.weight,
+              value: effectiveWeight,
+              scoreValue: effectiveWeight,
             });
           }
-          const existingValRec = valCol ? recordsMap.get(`${node.id}:${valCol.id}`) : null;
-          let finalVal = evaluated.value;
-          if (finalVal === null && existingValRec && existingValRec.value !== null && existingValRec.value !== undefined && existingValRec.value !== '') {
-            finalVal = Number(existingValRec.value);
-          }
 
-          if (valCol && (evaluated.matchedValueTarget || finalVal !== null)) {
+          if (valCol && (isBooleanType || evaluated.matchedValueTarget || finalVal !== null)) {
             recordsToUpsert.push({
               projectId,
               nodeId: node.id,
               columnId: valCol.id,
-              value: finalVal,
-              scoreValue: finalVal !== null ? finalVal : 0,
+              value: isBooleanType ? null : finalVal,
+              scoreValue: isBooleanType ? null : (finalVal !== null ? finalVal : 0),
             });
           }
           if (clientCol) {
@@ -893,14 +916,32 @@ export class ScorecardCalcService {
       }
     }
 
+    if (opts?.skipRollup) {
+      return {
+        calculatedRows,
+        overallScore: 0,
+      };
+    }
+
+    // Preserve any existing analyst overrides when refreshing ScorecardRollup
+    const existingRollup = await this.rollupModel.findOne({ where: { projectId } });
+    const overrides = existingRollup?.analystOverrides || {};
+
     // Now recalculate ScorecardRollup from real calculated rows strictly for assigned sections
     const categoryScores = assignedSections.map((section: any, idx: number) => {
       const secTitle = section.label || section.title || `Section ${idx + 1}`;
       const catKey = secTitle.toLowerCase().replace(/[^a-z0-9]/g, '_');
       const acc = categoryAccumulator[catKey] || { clientTotal: 0, highestTotal: 0 };
 
-      const clientPoints = Number(acc.clientTotal.toFixed(1));
+      let baseClientPoints = acc.clientTotal;
+      if (overrides[catKey]?.calibratedValue !== undefined) {
+        baseClientPoints = Number(overrides[catKey].calibratedValue);
+      } else if (overrides[section.id]?.calibratedValue !== undefined) {
+        baseClientPoints = Number(overrides[section.id].calibratedValue);
+      }
+
       const maxPoints = Number(acc.highestTotal.toFixed(1));
+      const clientPoints = Number(Math.min(baseClientPoints, maxPoints > 0 ? maxPoints : baseClientPoints).toFixed(1));
       const scorePct = maxPoints > 0 ? Number(((clientPoints / maxPoints) * 100).toFixed(1)) : 0;
       const score10 = Number((scorePct / 10).toFixed(1));
 

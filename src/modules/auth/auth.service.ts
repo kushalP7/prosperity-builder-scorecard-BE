@@ -50,7 +50,11 @@ export class AuthService {
     const email = dto.email.trim().toLowerCase();
     const existing = await this.userModel.findOne({ where: { email } });
     if (existing) {
-      throw new ConflictException(`An account with email '${email}' already exists.`);
+      throw new ConflictException(
+        existing.deleted
+          ? `Email '${email}' belongs to a deleted account and cannot be reused until that account is restored.`
+          : `An account with email '${email}' already exists.`,
+      );
     }
 
     const hashedPassword = await this.passwordService.hash(dto.password);
@@ -128,7 +132,7 @@ export class AuthService {
     const email = dto.email.trim().toLowerCase();
     const user = await this.userModel.findOne({ where: { email } });
 
-    if (!user) {
+    if (!user || user.deleted) {
       throw new UnauthorizedException('Invalid email or password.');
     }
 
@@ -186,7 +190,7 @@ export class AuthService {
       }
 
       const user = await this.userModel.findByPk(payload.sub);
-      if (!user || user.status !== 'active') {
+      if (!user || user.deleted || user.status !== 'active') {
         throw new UnauthorizedException('Session user is inactive or no longer exists.');
       }
 
@@ -244,7 +248,7 @@ export class AuthService {
    */
   async getMe(userId: string) {
     const user = await this.userModel.findByPk(userId);
-    if (!user) {
+    if (!user || user.deleted) {
       throw new UnauthorizedException('User profile not found.');
     }
     await this.ensureSubscriptionFresh(user);
@@ -260,7 +264,7 @@ export class AuthService {
    */
   async adminSendSetPasswordEmail(userId: string) {
     const user = await this.userModel.findByPk(userId);
-    if (!user) {
+    if (!user || user.deleted) {
       throw new BadRequestException('User not found.');
     }
     if (user.status === 'suspended') {
@@ -344,6 +348,7 @@ export class AuthService {
         inviteTokenHash: tokenHash,
         inviteTokenExpiresAt: { [Op.gt]: new Date() },
         status: { [Op.in]: ['pending', 'active'] },
+        deleted: { [Op.ne]: true },
       },
     });
 
@@ -397,7 +402,7 @@ export class AuthService {
    */
   async updateMe(userId: string, dto: { name?: string; avatarUrl?: string | null }) {
     const user = await this.userModel.findByPk(userId);
-    if (!user) {
+    if (!user || user.deleted) {
       throw new UnauthorizedException('User profile not found.');
     }
 

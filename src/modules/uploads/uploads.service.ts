@@ -114,6 +114,11 @@ export class UploadsService {
     return this.s3Provider.deleteFileByUrl(url);
   }
 
+  /** Read a stored file back into memory by its storage key (public_id). */
+  async downloadBuffer(keyOrPublicId: string): Promise<Buffer> {
+    return this.s3Provider.getObjectBuffer(keyOrPublicId);
+  }
+
   async deleteFile(
     keyOrPublicId: string,
     _resourceType: 'image' | 'raw' | 'video' | 'auto' = 'image',

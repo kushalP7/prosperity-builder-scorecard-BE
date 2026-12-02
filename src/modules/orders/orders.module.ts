@@ -2,6 +2,7 @@ import { Module, forwardRef } from '@nestjs/common';
 import { SequelizeModule } from '@nestjs/sequelize';
 import { Order } from './entities/order.entity';
 import { PaymentAttempt } from './entities/payment-attempt.entity';
+import { OrderInstallment } from './entities/order-installment.entity';
 import { OrdersService } from './orders.service';
 import { OrdersController } from './orders.controller';
 import { SettingsModule } from '../settings/settings.module';
@@ -13,7 +14,7 @@ import { Project } from '../projects/entities/project.entity';
 
 @Module({
   imports: [
-    SequelizeModule.forFeature([Order, PaymentAttempt, Project]),
+    SequelizeModule.forFeature([Order, PaymentAttempt, OrderInstallment, Project]),
     SettingsModule,
     forwardRef(() => ProjectsModule),
     UsersModule,

@@ -11,7 +11,7 @@ export class IngestionController {
   private assertStaff(role?: string) {
     const r = String(role || '').toLowerCase();
     if (r === 'customer' || r === 'subscriber' || r === 'client_viewer' || r === 'viewer') {
-      throw new ForbiddenException('Customers cannot run 3rd-party data ingestion.');
+      throw new ForbiddenException('Clients cannot run 3rd-party data ingestion.');
     }
   }
 

@@ -13,7 +13,7 @@ import { ApiBearerAuth, ApiOperation, ApiQuery, ApiTags } from '@nestjs/swagger'
 import { Throttle } from '@nestjs/throttler';
 import type { Response } from 'express';
 import { OrdersService } from './orders.service';
-import { CreateOrderDto } from './dto/create-order.dto';
+import { CreateOrderDto, MarkPaidDto } from './dto/create-order.dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { Roles } from '../auth/decorators/roles.decorator';
@@ -28,6 +28,13 @@ type AuthUser = { id: string; email?: string; name?: string; role?: string };
 @Controller(['api/v1/orders', 'orders'])
 export class OrdersController {
   constructor(private readonly ordersService: OrdersService) {}
+
+  private installmentLabelFor(order: any, attemptId: string): string | null {
+    const list = order?.installments || [];
+    if (list.length < 2) return null;
+    const hit = list.find((i: any) => i.paymentAttemptId === attemptId);
+    return hit ? hit.label : null;
+  }
 
   @Public()
   @Get('packages')
@@ -48,7 +55,7 @@ export class OrdersController {
   }
 
   @Get('mine')
-  @ApiOperation({ summary: 'Orders for the logged-in customer (Profile)' })
+  @ApiOperation({ summary: 'Orders for the logged-in client (Profile)' })
   async myOrders(@CurrentUser() user: AuthUser) {
     const data = await this.ordersService.findForCustomer({
       customerUserId: user.id,
@@ -58,7 +65,7 @@ export class OrdersController {
   }
 
   @Get('mine/allowance')
-  @ApiOperation({ summary: 'Project slot allowance for the logged-in customer (Option A)' })
+  @ApiOperation({ summary: 'Project slot allowance for the logged-in client (Option A)' })
   async myAllowance(@CurrentUser() user: AuthUser) {
     const data = await this.ordersService.getCustomerProjectAllowance({
       customerUserId: user.id,
@@ -67,8 +74,16 @@ export class OrdersController {
     return { success: true, data };
   }
 
+  @Get('mine/update-eligibility')
+  @ApiOperation({ summary: 'Initial-report projects the client can still order updates for (max 3 each)' })
+  async myUpdateEligibility(@CurrentUser() user: AuthUser) {
+    if (!user?.id) throw new UnauthorizedException('Authentication required.');
+    const data = await this.ordersService.getUpdateEligibility(user);
+    return { success: true, data };
+  }
+
   @Get('mine/payments')
-  @ApiOperation({ summary: 'Payment history for the logged-in customer (Profile)' })
+  @ApiOperation({ summary: 'Payment history for the logged-in client (Profile)' })
   async myPayments(@CurrentUser() user: AuthUser) {
     const orders = await this.ordersService.findForCustomer({
       customerUserId: user.id,
@@ -89,6 +104,7 @@ export class OrdersController {
         provider: a.provider,
         date: a.createdAt,
         projectName: o.packageName,
+        installmentLabel: this.installmentLabelFor(o, a.id),
       })),
     );
     return { success: true, data };
@@ -102,15 +118,24 @@ export class OrdersController {
   @ApiQuery({ name: 'search', required: false })
   @ApiQuery({ name: 'page', required: false, type: Number })
   @ApiQuery({ name: 'limit', required: false, type: Number })
+  @ApiQuery({ name: 'paymentType', required: false, enum: ['all', 'installment_1', 'installment_2', 'subsequent'] })
+  @ApiQuery({ name: 'dateFrom', required: false, description: 'YYYY-MM-DD' })
+  @ApiQuery({ name: 'dateTo', required: false, description: 'YYYY-MM-DD' })
   async listPayments(
     @Query('status') status?: string,
     @Query('search') search?: string,
     @Query('page') page?: string,
     @Query('limit') limit?: string,
+    @Query('paymentType') paymentType?: string,
+    @Query('dateFrom') dateFrom?: string,
+    @Query('dateTo') dateTo?: string,
   ) {
     const data = await this.ordersService.listPaymentLedger({
       status,
       search,
+      paymentType,
+      dateFrom,
+      dateTo,
       page: page !== undefined && page !== '' ? parseInt(page, 10) : undefined,
       limit: limit !== undefined && limit !== '' ? parseInt(limit, 10) : undefined,
     });
@@ -140,20 +165,17 @@ export class OrdersController {
     return { success: true, data };
   }
 
-  @Get(':id/receipts/:attemptId')
-  @ApiOperation({ summary: 'Download branded PDF payment receipt (owner or staff)' })
-  async downloadReceipt(
+  @Get(':id/invoice')
+  @ApiOperation({ summary: 'Download a paid invoice PDF (owner or staff). One invoice per recorded payment.' })
+  @ApiQuery({ name: 'attemptId', required: false, description: 'Payment to download the invoice for (default: latest)' })
+  async downloadInvoice(
     @Param('id') id: string,
-    @Param('attemptId') attemptId: string,
     @CurrentUser() user: AuthUser,
     @Res() res: Response,
+    @Query('attemptId') attemptId?: string,
   ) {
     if (!user?.id) throw new UnauthorizedException('Authentication required.');
-    const { buffer, filename } = await this.ordersService.getPaymentReceiptPdf(
-      id,
-      attemptId,
-      user,
-    );
+    const { buffer, filename } = await this.ordersService.getPaidInvoicePdf(id, user, attemptId || undefined);
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
     res.setHeader('Content-Length', String(buffer.length));
@@ -171,7 +193,7 @@ export class OrdersController {
   @Throttle({ default: { limit: 10, ttl: 60000 } })
   @ApiOperation({
     summary:
-      'Start offline checkout: create/reuse pending invoice order and email PDF (no entitlement until mark-paid)',
+      'Start offline checkout: create/reuse a pending order (no email; no entitlement until mark-paid)',
   })
   async create(@Body() dto: CreateOrderDto, @CurrentUser() user: AuthUser) {
     if (!user?.id) throw new UnauthorizedException('Authentication required.');
@@ -181,7 +203,7 @@ export class OrdersController {
       data,
       message:
         data?.message ||
-        'Invoice emailed. Order stays pending until a super admin marks it paid.',
+        'Your order request was sent successfully. Our team will review it shortly.',
     };
   }
 
@@ -193,16 +215,20 @@ export class OrdersController {
     summary:
       'Mark Invoice / mail check order as paid (super_admin only). Unlocks package.',
   })
-  async markPaid(@Param('id') id: string, @CurrentUser() user: AuthUser) {
+  async markPaid(
+    @Param('id') id: string,
+    @Body() body: MarkPaidDto,
+    @CurrentUser() user: AuthUser,
+  ) {
     if (!user?.id) throw new UnauthorizedException('Authentication required.');
-    const data = await this.ordersService.markPaid(id, user);
+    const data = await this.ordersService.markPaid(id, user, body?.sendInvoice !== false);
     return { success: true, data, message: data.message };
   }
 
   @Post(':id/refund')
   @UseGuards(RolesGuard)
   @Roles('super_admin')
-  @ApiOperation({ summary: 'Refund a fully paid order (super_admin)' })
+  @ApiOperation({ summary: 'Refund an order with recorded payment(s) (super_admin)' })
   async refund(@Param('id') id: string) {
     const data = await this.ordersService.refund(id);
     return { success: true, data, message: 'Order refunded successfully.' };
@@ -213,7 +239,7 @@ export class OrdersController {
   @Roles('super_admin', 'project_lead')
   @Throttle({ default: { limit: 20, ttl: 60000 } })
   @ApiOperation({
-    summary: 'Email a soft payment reminder to the order customer (pending / unpaid)',
+    summary: 'Email a soft payment reminder to the order client (pending / unpaid)',
   })
   async sendPaymentReminder(@Param('id') id: string) {
     const data = await this.ordersService.sendPaymentReminder(id);
@@ -226,13 +252,14 @@ export class OrdersController {
   @Throttle({ default: { limit: 20, ttl: 60000 } })
   @ApiOperation({
     summary:
-      'Email certified scorecard PDF download link to the customer (Orders send/resend)',
+      'Email certified scorecard PDF download link to the client (Orders send/resend)',
   })
   async sendProjectReport(
     @Param('id') id: string,
     @Param('projectId') projectId: string,
+    @Query('cycleId') cycleId?: string,
   ) {
-    const data = await this.ordersService.sendProjectReportForOrder(id, projectId);
+    const data = await this.ordersService.sendProjectReportForOrder(id, projectId, cycleId);
     return { success: true, data, message: data.message };
   }
 }
