@@ -7,7 +7,8 @@ const NOISE_PATH =
 
 /**
  * Logs every HTTP request when the response finishes.
- * Visible in PM2 out/error logs: METHOD /path status durationMs
+ * Uses req.ip (respects Express trust proxy / X-Forwarded-For).
+ * Visible in PM2 out/error logs.
  */
 @Injectable()
 export class RequestLoggingMiddleware implements NestMiddleware {
@@ -20,8 +21,18 @@ export class RequestLoggingMiddleware implements NestMiddleware {
 
     res.on('finish', () => {
       const ms = Date.now() - startedAt;
-      const line = `${method} ${path} ${res.statusCode} ${ms}ms`;
       const bare = (path || '').split('?')[0];
+      const entry = {
+        timestamp: new Date().toISOString(),
+        ip: req.ip || req.socket?.remoteAddress || undefined,
+        method,
+        path,
+        status: res.statusCode,
+        durationMs: ms,
+        userAgent: req.headers['user-agent'] || undefined,
+        referer: req.headers['referer'] || req.headers['referrer'] || undefined,
+      };
+      const line = JSON.stringify(entry);
 
       if (res.statusCode >= 500) {
         this.logger.error(line);
