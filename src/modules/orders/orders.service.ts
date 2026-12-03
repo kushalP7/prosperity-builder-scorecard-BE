@@ -44,6 +44,7 @@ import {
 } from '../../common/email-templates';
 import { buildInvoicePdf } from '../../common/invoice-pdf';
 import { getInvoiceCompany, getInvoiceVatRatePercent } from '../../common/invoice-config';
+import { prosperityBuilderScorecardReportFileName } from '../../common/scorecard-report-filename';
 type AuthUser = { id: string; email?: string; name?: string; role?: string };
 
 const STAFF_ROLES = new Set(['super_admin', 'project_lead']);
@@ -1696,7 +1697,7 @@ export class OrdersService implements OnModuleInit {
       throw new BadRequestException(
         reportKind === 'initial' && !cycle
           ? 'Initial scorecard PDF is required before sending the delivery email.'
-          : 'Detailed report PDF is required before sending the delivery email.',
+          : 'Prosperity Builder Scorecard® PDF is required before sending the delivery email.',
       );
     }
 
@@ -1720,11 +1721,12 @@ export class OrdersService implements OnModuleInit {
     }
 
     const customerName = String(order.customerName || project.clientName || 'Client').trim() || 'Client';
+    const defaultDetailedName = prosperityBuilderScorecardReportFileName(project.name);
     const reportFileName = cycle
-      ? String(cycle.certifiedReportFileName || '').trim() || 'Detailed-Scorecard-Report.pdf'
+      ? String(cycle.certifiedReportFileName || '').trim() || defaultDetailedName
       : reportKind === 'initial'
         ? String(project.initialReportFileName || '').trim() || 'Initial-Scorecard-Report.pdf'
-        : String(project.certifiedReportFileName || '').trim() || 'Detailed-Scorecard-Report.pdf';
+        : String(project.certifiedReportFileName || '').trim() || defaultDetailedName;
     const isResend = Boolean(opts.isResend);
     const projectName = cycle ? `${project.name} · ${cycle.label}` : project.name;
 
@@ -1745,8 +1747,8 @@ export class OrdersService implements OnModuleInit {
           ? `Updated initial scorecard - ${projectName} (${order.orderNumber})`
           : `Your initial scorecard is ready - ${projectName} (${order.orderNumber})`
         : isResend
-          ? `Updated detailed scorecard report - ${projectName} (${order.orderNumber})`
-          : `Your detailed scorecard report is ready - ${projectName} (${order.orderNumber})`;
+          ? `Updated Prosperity Builder Scorecard® - ${projectName} (${order.orderNumber})`
+          : `Your Prosperity Builder Scorecard® is ready - ${projectName} (${order.orderNumber})`;
 
     await this.emailService.sendEmail({
       to,

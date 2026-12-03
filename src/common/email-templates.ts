@@ -872,7 +872,7 @@ export interface ScorecardReportEmailData {
   reportFileName: string;
   downloadUrl: string;
   isResend?: boolean;
-  /** initial = publish-time auto PDF; detailed = admin-uploaded certified report */
+  /** initial = publish-time auto PDF; detailed = admin-uploaded Prosperity Builder Scorecard® */
   reportKind?: 'initial' | 'detailed';
 }
 
@@ -886,23 +886,23 @@ export function buildScorecardReportDeliveredTemplate(
   const firstName = escapeHtml((data.customerName || 'Client').trim().split(/\s+/)[0]);
   const isResend = Boolean(data.isResend);
   const kind = data.reportKind === 'initial' ? 'initial' : 'detailed';
-  const kindLabel = kind === 'initial' ? 'Initial Scorecard Report' : 'Detailed Scorecard Report';
+  const kindLabel = kind === 'initial' ? 'Initial Scorecard Report' : 'Prosperity Builder Scorecard®';
   const headline =
     kind === 'initial'
       ? isResend
         ? 'Your initial scorecard (updated)'
         : 'Your initial scorecard is ready'
       : isResend
-        ? 'Your detailed scorecard report (updated)'
-        : 'Your detailed scorecard report is ready';
+        ? 'Your Prosperity Builder Scorecard® (updated)'
+        : 'Your Prosperity Builder Scorecard® is ready';
   const intro =
     kind === 'initial'
       ? isResend
         ? `We are sending an updated copy of the <strong>initial</strong> scorecard report for <strong style="color: #111827;">${escapeHtml(data.projectName)}</strong>.`
-        : `Your project has been published. We are pleased to deliver the <strong>initial</strong> scorecard report for <strong style="color: #111827;">${escapeHtml(data.projectName)}</strong>. A detailed certified report will follow in approximately 15–30 days.`
+        : `Your project has been published. We are pleased to deliver the <strong>initial</strong> scorecard report for <strong style="color: #111827;">${escapeHtml(data.projectName)}</strong>. Your <strong>Prosperity Builder Scorecard®</strong> will follow in approximately 15–30 days.`
       : isResend
-        ? `We are sending an updated copy of the <strong>detailed</strong> scorecard report for <strong style="color: #111827;">${escapeHtml(data.projectName)}</strong>.`
-        : `We are pleased to deliver your <strong>detailed</strong> scorecard report for <strong style="color: #111827;">${escapeHtml(data.projectName)}</strong>. The full assessment is ready for download.`;
+        ? `We are sending an updated copy of the <strong>Prosperity Builder Scorecard®</strong> for <strong style="color: #111827;">${escapeHtml(data.projectName)}</strong>.`
+        : `We are pleased to deliver your <strong>Prosperity Builder Scorecard®</strong> for <strong style="color: #111827;">${escapeHtml(data.projectName)}</strong>. The full assessment is ready for download.`;
 
   return `
 <!DOCTYPE html>
@@ -1072,10 +1072,10 @@ export function buildScorecardReportDeliveredText(data: ScorecardReportEmailData
     kind === 'initial'
       ? isResend
         ? `We are sending an updated copy of the initial scorecard report for ${data.projectName}.`
-        : `Your project has been published. The initial scorecard report for ${data.projectName} is ready. A detailed certified report will follow in approximately 15–30 days.`
+        : `Your project has been published. The initial scorecard report for ${data.projectName} is ready. Your Prosperity Builder Scorecard® will follow in approximately 15–30 days.`
       : isResend
-        ? `We are sending an updated copy of the detailed scorecard report for ${data.projectName}.`
-        : `We are pleased to deliver your detailed scorecard report for ${data.projectName}. The assessment is complete and ready for download.`,
+        ? `We are sending an updated copy of the Prosperity Builder Scorecard® for ${data.projectName}.`
+        : `We are pleased to deliver your Prosperity Builder Scorecard® for ${data.projectName}. The assessment is complete and ready for download.`,
     '',
     'Delivery details:',
     `  Order: ${data.orderNumber}`,

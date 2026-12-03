@@ -28,6 +28,7 @@ import { UploadsService } from '../uploads/uploads.service';
 import { QuestionnaireStatus, QuestionnaireSubmission } from '../intake/entities/questionnaire-submission.entity';
 import { ProjectCyclesService } from './project-cycles.service';
 import { buildInitialScorecardPdf } from '../../common/initial-scorecard-pdf';
+import { prosperityBuilderScorecardReportFileName } from '../../common/scorecard-report-filename';
 
 export type ActorUser = { id: string; email?: string; role?: string };
 
@@ -155,17 +156,16 @@ export class ProjectsService {
 
     const publicId = pointer ? pointer.publicId : project.certifiedReportPublicId;
     if (!publicId) {
-      throw new NotFoundException('Detailed scorecard PDF not found. Upload it from Calibration & Release.');
+      throw new NotFoundException('Prosperity Builder Scorecard® PDF not found. Upload it from Calibration & Release.');
     }
     if (!this.uploadsService) {
       throw new BadRequestException('File storage is not configured.');
     }
 
     const buffer = await this.uploadsService.downloadBuffer(publicId);
-    const sequence = await this.resolveCycleSequence(project, pointer?.sequence);
-    const projectPart = this.sanitizeFilenameSegment(project.name) || project.id;
-    const cyclePart = sequence > 0 ? `Update-${sequence}` : 'Initial';
-    const filename = `Certified-Report-${projectPart}-${cyclePart}.pdf`;
+    const filename =
+      (pointer?.fileName && String(pointer.fileName).trim()) ||
+      prosperityBuilderScorecardReportFileName(project.name);
     return { buffer, filename };
   }
 

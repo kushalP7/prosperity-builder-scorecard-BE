@@ -105,7 +105,7 @@ export class ProjectsController {
   }
 
   @Get(':id/detailed-report/download')
-  @ApiOperation({ summary: 'Download the detailed scorecard PDF as an attachment (owner or staff)' })
+  @ApiOperation({ summary: 'Download the Prosperity Builder Scorecard® PDF as an attachment (owner or staff)' })
   async downloadDetailedReport(
     @CurrentUser() user: { id: string; email?: string; role?: string },
     @Param('id') id: string,

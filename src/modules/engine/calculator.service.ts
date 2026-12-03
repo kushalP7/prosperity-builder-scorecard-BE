@@ -26,13 +26,14 @@ import { OrdersService } from '../orders/orders.service';
 import { UploadsService } from '../uploads/uploads.service';
 import { getErrorMessage } from '../../common/errors';
 import { buildInitialScorecardPdf, buildTopLowPerformingPdf } from '../../common/initial-scorecard-pdf';
+import { prosperityBuilderScorecardReportFileName } from '../../common/scorecard-report-filename';
 import { ScorecardCalcService } from './scorecard-calc.service';
 
 export type CertifiedReportPayload = {
   reportUrl: string;
   reportPublicId?: string;
   reportFileName?: string;
-  /** When true, email the saved detailed report to the customer. */
+  /** When true, email the saved Prosperity Builder Scorecard® report to the customer. */
   sendEmail?: boolean;
   /** Released report. The PDF is stored on that report, not the active project. */
   cycleId?: string;
@@ -101,11 +102,12 @@ export class CalculatorService {
     const next = this.assertReportPayload(payload);
     const previousUrl = project.certifiedReportUrl;
     const previousPublicId = project.certifiedReportPublicId;
+    const reportFileName = prosperityBuilderScorecardReportFileName(project.name);
 
     await project.update({
       certifiedReportUrl: next.reportUrl,
       certifiedReportPublicId: next.reportPublicId,
-      certifiedReportFileName: next.reportFileName,
+      certifiedReportFileName: reportFileName,
       certifiedReportUploadedAt: new Date(),
     });
 
@@ -524,12 +526,12 @@ export class CalculatorService {
       }
       const reason =
         r.reason === 'no_order'
-          ? 'This project is not linked to a client order, so there is no client to email.'
+          ? 'this project isn’t linked to a client order yet.'
           : r.reason === 'order_missing'
-            ? 'The linked order could not be found.'
+            ? 'the linked order could not be found.'
             : r.reason === 'payment_due'
-              ? 'Held: the second installment is not recorded yet. The report is emailed automatically once it is.'
-              : `Email skipped (${r.reason || 'unknown reason'}).`;
+              ? 'the second installment isn’t recorded yet. The report emails automatically once it is.'
+              : `email was skipped (${r.reason || 'unknown reason'}).`;
       this.logger.warn(`${reportKind} scorecard email skipped for project ${projectId}: ${reason}`);
       return { sent: false, reason };
     } catch (err: unknown) {
@@ -609,7 +611,7 @@ export class CalculatorService {
     if (!project) throw new NotFoundException(`Project ${projectId} not found`);
 
     if (project.status !== ProjectStatus.PUBLISHED) {
-      throw new BadRequestException('Publish the scorecard before uploading the detailed report.');
+      throw new BadRequestException('Publish the scorecard before uploading the Prosperity Builder Scorecard® report.');
     }
 
     const hadDetailed = Boolean(String(project.certifiedReportUrl || '').trim());
@@ -621,12 +623,14 @@ export class CalculatorService {
       ? await this.sendReportEmail(projectId, 'detailed', hadDetailed)
       : null;
 
-    const saved = hadDetailed ? 'Detailed report replaced.' : 'Detailed report saved.';
+    const saved = hadDetailed
+      ? 'Prosperity Builder Scorecard® replaced.'
+      : 'Prosperity Builder Scorecard® saved.';
     const message = !emailStatus
       ? `${saved} The client was not emailed.`
       : emailStatus.sent
         ? `${saved} Emailed to ${emailStatus.to}.`
-        : `${saved} The client email was NOT sent: ${emailStatus.reason}`;
+        : `${saved} Email wasn’t sent — ${emailStatus.reason}`;
 
     return {
       projectId,
@@ -653,18 +657,19 @@ export class CalculatorService {
       throw new BadRequestException('Upload the active report from the current project.');
     }
     if (cycle.status !== ProjectStatus.PUBLISHED) {
-      throw new BadRequestException('Publish the scorecard before uploading the detailed report.');
+      throw new BadRequestException('Publish the scorecard before uploading the Prosperity Builder Scorecard® report.');
     }
 
     const next = this.assertReportPayload(report);
     const previousUrl = cycle.certifiedReportUrl;
     const previousPublicId = cycle.certifiedReportPublicId;
     const hadDetailed = Boolean(String(previousUrl || '').trim());
+    const reportFileName = prosperityBuilderScorecardReportFileName(project.name);
 
     await cycle.update({
       certifiedReportUrl: next.reportUrl,
       certifiedReportPublicId: next.reportPublicId,
-      certifiedReportFileName: next.reportFileName,
+      certifiedReportFileName: reportFileName,
       certifiedReportUploadedAt: new Date(),
     });
 
@@ -684,12 +689,14 @@ export class CalculatorService {
     const emailStatus = sendEmail
       ? await this.sendReportEmail(projectId, 'detailed', hadDetailed, cycleId)
       : null;
-    const saved = hadDetailed ? 'Detailed report replaced.' : 'Detailed report saved.';
+    const saved = hadDetailed
+      ? 'Prosperity Builder Scorecard® replaced.'
+      : 'Prosperity Builder Scorecard® saved.';
     const message = !emailStatus
       ? `${saved} The client was not emailed.`
       : emailStatus.sent
         ? `${saved} Emailed to ${emailStatus.to}.`
-        : `${saved} The client email was NOT sent: ${emailStatus.reason}`;
+        : `${saved} Email wasn’t sent — ${emailStatus.reason}`;
 
     return {
       projectId,
