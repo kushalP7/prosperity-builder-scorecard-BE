@@ -8,14 +8,17 @@ import {
   Optional,
   Logger,
 } from '@nestjs/common';
-import { QueryTypes } from 'sequelize';
+import { Op, QueryTypes } from 'sequelize';
 import { orderHoldsReports } from '../../common/order-entitlement';
 import { InjectModel } from '@nestjs/sequelize';
 import { ScorecardRollup } from './entities/scorecard-rollup.entity';
 import { Project, ProjectStatus } from '../projects/entities/project.entity';
 import { ProjectCycle } from '../projects/entities/project-cycle.entity';
 import { ProjectDataRecord } from '../projects/entities/project-data-record.entity';
-import { QuestionnaireSubmission } from '../intake/entities/questionnaire-submission.entity';
+import {
+  QuestionnaireStatus,
+  QuestionnaireSubmission,
+} from '../intake/entities/questionnaire-submission.entity';
 import { ExternalDataStaging } from '../ingestion/entities/external-data-staging.entity';
 import { PaymentsService } from '../payments/payments.service';
 import { MilestoneType } from '../payments/entities/payment-milestone.entity';
@@ -129,6 +132,69 @@ export class CalculatorService {
     return 'Excellent';
   }
 
+  /** Scores must wait for a submitted questionnaire — engine defaults must not invent results. */
+  private async isIntakeSubmitted(projectId: string): Promise<boolean> {
+    const row = await this.questionnaireModel.findOne({
+      where: {
+        projectId,
+        status: { [Op.in]: [QuestionnaireStatus.SUBMITTED, QuestionnaireStatus.VERIFIED] },
+      },
+      attributes: ['id'],
+    });
+    return !!row;
+  }
+
+  private async upsertZeroRollup(
+    projectId: string,
+    project: Project,
+    existingRollup: ScorecardRollup | null,
+    overrides: Record<string, any> = {},
+  ): Promise<ScorecardRollup> {
+    const assignedSections = project.assignedSections || [];
+    const categoryScores = assignedSections.map((sec: any, idx: number) => {
+      const secTitle = sec.label || sec.title || `Section ${idx + 1}`;
+      const secKey = secTitle.toLowerCase().replace(/[^a-z0-9]/g, '_');
+      const metricsCount = (sec.categories || []).reduce(
+        (sum: number, c: any) => sum + (c.groups?.length || 1),
+        0,
+      );
+      return {
+        categoryKey: secKey,
+        categoryLabel: secTitle,
+        totalClientPoints: 0,
+        totalMaxPoints: 0,
+        scorePercentage: 0,
+        scoreTenScale: 0,
+        rank: idx + 1,
+        metricsCount: metricsCount || 6,
+      };
+    });
+
+    const emptyData = {
+      overallScoreTenScale: 0,
+      overallScorePercentage: 0,
+      performanceBand: 'Average' as const,
+      categoryScores,
+      isCalibrated: false,
+    };
+
+    if (existingRollup) {
+      await existingRollup.update({
+        ...emptyData,
+        // Drop overrides so Calibration does not keep pre-intake placeholder values.
+        analystOverrides: {},
+      });
+      return existingRollup;
+    }
+
+    return this.rollupModel.create({
+      projectId,
+      ...emptyData,
+      calibrationNotes: null,
+      analystOverrides: overrides,
+    });
+  }
+
   async getRollup(projectId: string): Promise<ScorecardRollup> {
     const project = await this.projectModel.findByPk(projectId);
     let rollup = await this.rollupModel.findOne({ where: { projectId } });
@@ -136,6 +202,10 @@ export class CalculatorService {
     if (!project) {
       if (!rollup) throw new NotFoundException(`Project ${projectId} not found`);
       return rollup;
+    }
+
+    if (!(await this.isIntakeSubmitted(projectId))) {
+      return this.upsertZeroRollup(projectId, project, rollup);
     }
 
     const assignedSections = project.assignedSections || [];
@@ -161,16 +231,19 @@ export class CalculatorService {
   }
 
   async calculateProjectScorecard(projectId: string): Promise<ScorecardRollup> {
-    if (this.scorecardCalcService) {
-      await this.scorecardCalcService.calculateAllRowsForProject(projectId, { skipRollup: true });
-    }
     const project = await this.projectModel.findByPk(projectId);
     if (!project) throw new NotFoundException(`Project ${projectId} not found`);
 
-    const questionnaire = await this.questionnaireModel.findOne({ where: { projectId } });
-    const stagedData = await this.stagingModel.findAll({ where: { projectId } });
     const existingRollup = await this.rollupModel.findOne({ where: { projectId } });
     const overrides = existingRollup?.analystOverrides || {};
+
+    if (!(await this.isIntakeSubmitted(projectId))) {
+      return this.upsertZeroRollup(projectId, project, existingRollup, overrides);
+    }
+
+    if (this.scorecardCalcService) {
+      await this.scorecardCalcService.calculateAllRowsForProject(projectId, { skipRollup: true });
+    }
 
     const allRecords = await this.recordModel.findAll({ where: { projectId } });
     const recordsMap = new Map<string, any>();
@@ -315,9 +388,29 @@ export class CalculatorService {
     return this.getRollup(projectId);
   }
 
+  private assertPublishPrerequisites(project: Project, intakeSubmitted: boolean) {
+    if (!intakeSubmitted) {
+      throw new BadRequestException(
+        'Cannot publish until the client has submitted the intake questionnaire.',
+      );
+    }
+    const ready = [
+      ProjectStatus.CALCULATED,
+      ProjectStatus.IN_REVIEW,
+      ProjectStatus.PUBLISHED,
+    ].includes(project.status as ProjectStatus);
+    if (!ready) {
+      throw new BadRequestException(
+        'Cannot publish until Sync & Calculate has completed (project status must be CALCULATED or later).',
+      );
+    }
+  }
+
   async publishScorecard(projectId: string, _report?: CertifiedReportPayload): Promise<any> {
     const project = await this.projectModel.findByPk(projectId);
     if (!project) throw new NotFoundException(`Project ${projectId} not found`);
+
+    this.assertPublishPrerequisites(project, await this.isIntakeSubmitted(projectId));
 
     const rollup = await this.getRollup(projectId);
     if (!rollup?.categoryScores?.length) {
