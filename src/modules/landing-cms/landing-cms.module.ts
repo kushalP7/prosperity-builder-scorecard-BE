@@ -12,6 +12,8 @@ import { LandingProjectsService } from './services/landing-projects.service';
 import { LandingProjectsController } from './controllers/landing-projects.controller';
 import { LandingPartnersService } from './services/landing-partners.service';
 import { LandingPartnersController } from './controllers/landing-partners.controller';
+import { SitemapService } from './services/sitemap.service';
+import { SitemapController } from './controllers/sitemap.controller';
 import { UploadsModule } from '../uploads/uploads.module';
 import { LandingCacheService } from './cache/landing-cache.service';
 
@@ -25,6 +27,7 @@ import { LandingCacheService } from './cache/landing-cache.service';
     LandingMediaController,
     LandingProjectsController,
     LandingPartnersController,
+    SitemapController,
   ],
   providers: [
     LandingCacheService,
@@ -32,6 +35,7 @@ import { LandingCacheService } from './cache/landing-cache.service';
     LandingMediaService,
     LandingProjectsService,
     LandingPartnersService,
+    SitemapService,
   ],
   exports: [
     LandingReportsService,

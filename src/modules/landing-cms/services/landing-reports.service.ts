@@ -128,6 +128,32 @@ export class LandingReportsService {
     });
   }
 
+  /** Lightweight rows for sitemap.xml (published reports only, excluding external newsletters). */
+  async listPublishedForSitemap(): Promise<Array<{ slug: string; lastmod: Date }>> {
+    const rows = await this.reportModel.findAll({
+      attributes: ['slug', 'publishedAt', 'updatedAt'],
+      where: {
+        deleted: false,
+        status: 'published',
+        [Op.or]: [{ type: 'report' }, { type: null }],
+      },
+      order: [['publishedAt', 'DESC'], ['createdAt', 'DESC']],
+      limit: MAX_UNPAGINATED_ROWS,
+    });
+    return rows
+      .filter((r) => Boolean(String(r.slug || '').trim()))
+      .map((r) => ({
+        slug: String(r.slug).trim(),
+        // Prefer the later of publishedAt / updatedAt so <lastmod> reflects real content edits.
+        lastmod: (() => {
+          const published = r.publishedAt ? new Date(r.publishedAt).getTime() : 0;
+          const updated = r.updatedAt ? new Date(r.updatedAt).getTime() : 0;
+          const ms = Math.max(published, updated);
+          return ms > 0 ? new Date(ms) : new Date(0);
+        })(),
+      }));
+  }
+
   async findBySlug(slug: string): Promise<LandingReport> {
     const report = await this.reportModel.findOne({ where: { slug, deleted: false } });
     if (!report) {
