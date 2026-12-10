@@ -58,19 +58,43 @@ async function bootstrap() {
   // Enable HTTP Gzip compression for fast payloads
   app.use(compression());
 
-  // CORS: set CORS_ORIGINS="https://your-site.com,https://www.your-site.com" to restrict.
-  // FRONTEND_URL is always allowed. Unset keeps the previous permissive behaviour.
+
+  // CORS: explicitly allow trusted production frontend origins.
   const corsOrigins = resolveCorsOrigins();
-  if (!corsOrigins && isProd) {
-    logger.warn('CORS_ORIGINS is not set - allowing ALL origins. Set it in production .env to restrict.');
+
+  if (isProd && (!corsOrigins || corsOrigins.length === 0)) {
+    throw new Error(
+      'CORS_ORIGINS must be configured in production. Refusing to start with permissive CORS.',
+    );
   }
+
   app.enableCors({
     origin: corsOrigins ?? '*',
-    methods: 'GET,HEAD,PUT,PATCH,POST,DELETE,OPTIONS',
-    credentials: true,
-    // Lets the browser read retry delays and attachment filenames on cross-origin responses
-    exposedHeaders: ['Retry-After', 'Content-Disposition'],
+    credentials: false,
+    methods: [
+      'GET',
+      'HEAD',
+      'POST',
+      'PUT',
+      'PATCH',
+      'DELETE',
+      'OPTIONS',
+    ],
+    allowedHeaders: [
+      'Content-Type',
+      'Authorization',
+    ],
+    exposedHeaders: [
+      'Retry-After',
+      'Content-Disposition',
+    ],
   });
+
+  logger.log(
+    `CORS allowed origins: ${corsOrigins?.join(', ') ?? 'Development fallback'}`,
+  );
+
+
 
   // Global Interceptors & Filters
   app.useGlobalInterceptors(new TransformInterceptor());
